@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import json
+import threading
 import time
 from pathlib import Path
 
 import pytest
 from watchdog.events import FileClosedNoWriteEvent, FileOpenedEvent
 
-from insister.cli import main
+from insister.cli import main as cli_main
 from insister.config import load_config
 from insister.controller import Controller
+from insister.document import DocumentError, load_document
 
 
 def _write(path: Path, text: str) -> None:
@@ -102,7 +104,7 @@ def test_stale_readiness_file_removed_before_invalid_config_oneshot(
     readiness.write_text("ready\n", encoding="utf-8")
     bad_cfg = tmp_path / "missing.yaml"
 
-    code = main(
+    code = cli_main(
         ["reconcile", "--config", str(bad_cfg), "--once", "--readiness-file", str(readiness)]
     )
 
@@ -120,7 +122,9 @@ def test_failed_oneshot_removes_stale_readiness_file(tmp_path: Path) -> None:
     _write(cfg, f"documents:\n  - name: app\n    base: {base}\n    projection: {projection}\n")
     readiness.write_text("ready\n", encoding="utf-8")
 
-    code = main(["reconcile", "--config", str(cfg), "--once", "--readiness-file", str(readiness)])
+    code = cli_main(
+        ["reconcile", "--config", str(cfg), "--once", "--readiness-file", str(readiness)]
+    )
 
     assert code == 1
     assert not readiness.exists()
@@ -194,3 +198,108 @@ def test_refresh_ready_does_not_restore_after_stop(tmp_path: Path) -> None:
     # Simulate in-flight reconcile completion trying to refresh readiness.
     controller._refresh_ready()
     assert not controller.ready
+
+
+def test_stop_and_refresh_race_does_not_restore_readiness(tmp_path: Path) -> None:
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(base, '{"a": 1}')
+    _write(projection, '{"a": 1}')
+    _write(cfg, f"documents:\n  - name: app\n    base: {base}\n    projection: {projection}\n")
+
+    for _ in range(50):
+        controller = Controller(load_config(cfg))
+        assert controller.run_once() == 0
+        barrier = threading.Barrier(2)
+
+        def refresher(b: threading.Barrier = barrier, c: Controller = controller) -> None:
+            b.wait()
+            for _ in range(200):
+                c._refresh_ready()
+
+        def stopper(b: threading.Barrier = barrier, c: Controller = controller) -> None:
+            b.wait()
+            c.stop()
+
+        t1 = threading.Thread(target=refresher)
+        t2 = threading.Thread(target=stopper)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert controller.ready is False
+
+
+def test_continuous_shutdown_removes_readiness_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg = tmp_path / "insister.yaml"
+    readiness = tmp_path / "ready"
+    _write(base, '{"a": 1}')
+    _write(projection, '{"a": 1}')
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+watch:
+  debounce_ms: 20
+  reconcile_interval_seconds: 60
+""",
+    )
+
+    def run_then_stop(self: Controller) -> int:
+        # Run reconciliation once, mark ready, then stop to simulate graceful shutdown.
+        results = self.reconcile_all(reason="startup")
+        self.stop()
+        return 0 if all(v is None for v in results.values()) else 1
+
+    monkeypatch.setattr(Controller, "run", run_then_stop)
+
+    code = cli_main(["reconcile", "--config", str(cfg), "--readiness-file", str(readiness)])
+
+    assert code == 0
+    assert not readiness.exists()
+
+
+def test_duplicate_json_key_does_not_leak_secret(tmp_path: Path) -> None:
+    secret = "SECRET_KEY_123"
+    bad = tmp_path / "bad.json"
+    _write(bad, '{"' + secret + '": 1, "' + secret + '": 2}')
+
+    with pytest.raises(DocumentError) as excinfo:
+        load_document(bad)
+
+    msg = str(excinfo.value)
+    assert secret not in msg
+    assert "Duplicate JSON object key" in msg
+
+
+def test_duplicate_yaml_key_does_not_leak_secret(tmp_path: Path) -> None:
+    secret = "SECRET_KEY_123"
+    bad = tmp_path / "bad.yaml"
+    _write(bad, f"{secret}: 1\n{secret}: 2\n")
+
+    with pytest.raises(DocumentError) as excinfo:
+        load_document(bad)
+
+    msg = str(excinfo.value)
+    assert secret not in msg
+    assert "Duplicate YAML mapping key" in msg
+
+
+def test_non_string_yaml_key_does_not_leak_secret(tmp_path: Path) -> None:
+    # Non-string key (integer) should not be repr'd into message as content; type is safe.
+    bad = tmp_path / "bad.yaml"
+    _write(bad, "?\n  - 1\n  - 2\n: value\n")
+
+    with pytest.raises(DocumentError) as excinfo:
+        load_document(bad)
+
+    msg = str(excinfo.value)
+    assert "Unsupported non-string YAML mapping key" in msg

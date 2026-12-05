@@ -96,6 +96,7 @@ class Controller:
         self._stop_event = threading.Event()
         self._wake_event = threading.Event()
         self._ready = threading.Event()
+        self._ready_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._pending: dict[str, threading.Timer] = {}
         self._pending_lock = threading.Lock()
@@ -107,20 +108,22 @@ class Controller:
 
     def _refresh_ready(self) -> None:
         # Never publish readiness after shutdown has started.
-        if self._stop_event.is_set():
-            self._ready.clear()
-            return
-        if self._states and all(
-            s.last_success and s.last_error is None for s in self._states.values()
-        ):
-            self._ready.set()
-        else:
-            self._ready.clear()
+        with self._ready_lock:
+            if self._stop_event.is_set():
+                self._ready.clear()
+                return
+            if self._states and all(
+                s.last_success and s.last_error is None for s in self._states.values()
+            ):
+                self._ready.set()
+            else:
+                self._ready.clear()
 
     def stop(self) -> None:
-        self._stop_event.set()
+        with self._ready_lock:
+            self._stop_event.set()
+            self._ready.clear()
         self._wake_event.set()
-        self._ready.clear()
         with self._pending_lock:
             timers = list(self._pending.values())
             self._pending.clear()

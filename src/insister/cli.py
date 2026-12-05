@@ -140,7 +140,7 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
             was_ready = False
             while not controller._stop_event.is_set():
                 is_ready = controller.ready
-                if is_ready and not was_ready:
+                if is_ready and not was_ready and not controller._stop_event.is_set():
                     try:
                         _write_readiness_file(readiness_file)
                         LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
@@ -166,7 +166,8 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     finally:
         controller.stop()
         if readiness_thread is not None:
-            readiness_thread.join(timeout=2)
+            # Wait for readiness publisher to exit before final cleanup.
+            readiness_thread.join()
         _remove_readiness_file(readiness_file)
 
 
