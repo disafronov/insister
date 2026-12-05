@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -97,20 +98,27 @@ class Controller:
         self._wake_event = threading.Event()
         self._ready = threading.Event()
         self._ready_lock = threading.Lock()
+        # Plain flag for signal handlers (threading.Event.set() is not signal-safe).
+        self._stop_requested: bool = False
         self._threads: list[threading.Thread] = []
         self._pending: dict[str, threading.Timer] = {}
         self._pending_lock = threading.Lock()
         self._debounce_seconds = max(config.watch.debounce_ms, 0) / 1000.0
 
     @property
+    def stop_requested(self) -> bool:
+        # bool() prevents mypy from narrowing to Literal[False] across the loop.
+        return bool(self._stop_requested) or self._stop_event.is_set()
+
+    @property
     def ready(self) -> bool:
         # Readiness is never reported after shutdown has started.
-        return self._ready.is_set() and not self._stop_event.is_set()
+        return self._ready.is_set() and not self.stop_requested
 
     def _refresh_ready(self) -> None:
         # Never publish readiness after shutdown has started.
         with self._ready_lock:
-            if self._stop_event.is_set():
+            if self.stop_requested:
                 self._ready.clear()
                 return
             if self._states and all(
@@ -121,7 +129,8 @@ class Controller:
                 self._ready.clear()
 
     def request_stop(self) -> None:
-        """Request shutdown without taking locks (safe for signal handlers)."""
+        """Request shutdown from normal context."""
+        self._stop_requested = True
         self._stop_event.set()
         self._wake_event.set()
 
@@ -136,7 +145,7 @@ class Controller:
             timer.cancel()
 
     def _schedule(self, name: str) -> None:
-        if self._stop_event.is_set():
+        if self.stop_requested:
             return
         delay = self._debounce_seconds
         with self._pending_lock:
@@ -413,12 +422,20 @@ class Controller:
                 logger.info("initial_reconciliation_completed")
 
             interval = self.config.watch.reconcile_interval_seconds
+            next_periodic = time.monotonic() + interval
             while not self._stop_event.is_set():
-                self._wake_event.wait(timeout=interval)
-                self._wake_event.clear()
-                if self._stop_event.is_set():
+                if self._stop_requested:
                     break
+                wait_for = min(1.0, max(0.0, next_periodic - time.monotonic()))
+                self._wake_event.wait(timeout=wait_for)
+                self._wake_event.clear()
+                if self._stop_requested or self._stop_event.is_set():
+                    break
+                now = time.monotonic()
+                if now < next_periodic:
+                    continue
                 self.reconcile_all(reason="periodic")
+                next_periodic = time.monotonic() + interval
             return 0
         finally:
             self.stop()
