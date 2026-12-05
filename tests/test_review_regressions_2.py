@@ -303,3 +303,22 @@ def test_non_string_yaml_key_does_not_leak_secret(tmp_path: Path) -> None:
 
     msg = str(excinfo.value)
     assert "Unsupported non-string YAML mapping key" in msg
+
+
+def test_request_stop_safe_when_ready_lock_held(tmp_path: Path) -> None:
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(base, '{"a": 1}')
+    _write(projection, '{"a": 1}')
+    _write(cfg, f"documents:\n  - name: app\n    base: {base}\n    projection: {projection}\n")
+
+    controller = Controller(load_config(cfg))
+    assert controller.run_once() == 0
+
+    # Simulate SIGTERM handler interrupting code that holds readiness lock.
+    with controller._ready_lock:
+        controller.request_stop()
+
+    assert controller._stop_event.is_set()
+    assert controller.ready is False

@@ -128,7 +128,8 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         LOG.info("signal_received", extra={"signal": signum})
-        controller.stop()
+        # Signal-handler safe: do not take locks that may be held by interrupted code.
+        controller.request_stop()
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
