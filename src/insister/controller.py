@@ -1,0 +1,438 @@
+"""Long-running reconciliation controller."""
+
+from __future__ import annotations
+
+import logging
+import threading
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from watchdog.events import FileSystemEvent, FileSystemEventHandler, FileSystemMovedEvent
+from watchdog.observers import Observer
+
+from insister.config import DocumentConfig, InsisterConfig
+from insister.document import (
+    DocumentError,
+    detect_format,
+    dumps_document,
+    load_document,
+    parse_document_text,
+    semantically_equal,
+)
+from insister.fs import atomic_write_text
+from insister.merge import _json_equal as json_equal
+from insister.merge import reconcile
+
+logger = logging.getLogger("insister")
+
+
+class ReconcileError(RuntimeError):
+    """Raised when a document cannot be reconciled."""
+
+
+@dataclass
+class DocumentState:
+    """Mutable runtime state for one managed document."""
+
+    config: DocumentConfig
+    lock: threading.Lock = field(default_factory=threading.Lock)
+    last_written_projection: str | None = None
+    last_error: str | None = None
+
+
+def _fingerprint_text(text: str) -> str:
+    # Small stable fingerprint for loop suppression; not for security.
+    import hashlib  # noqa: PLC0415
+
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _read_text_if_exists(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def _load_document_for_reconcile(path: Path, *, kind: str) -> Any:
+    try:
+        return load_document(path)
+    except FileNotFoundError:
+        raise
+    except DocumentError:
+        raise
+    except OSError as exc:
+        raise DocumentError(f"Cannot read {kind} document {path}: {exc}") from exc
+
+
+def _collect_diff_paths(_base: Any, before: Any, after: Any, prefix: str = "") -> list[str]:
+    """Collect a small set of changed JSON Pointer paths for logging.
+
+    This is intentionally shallow/compact: it reports paths where the reconciled
+    projection differs from the observed projection.
+    """
+    if json_equal(before, after):
+        return []
+    # If values differ and are not both dicts, report this path.
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return [prefix or ""]
+    keys = sorted(set(before) | set(after))
+    out: list[str] = []
+    for key in keys:
+        child = f"{prefix}/{key.replace('~', '~0').replace('/', '~1')}"
+        if key not in after:
+            out.append(child)
+            continue
+        if key not in before:
+            out.append(child)
+            continue
+        out.extend(_collect_diff_paths(None, before[key], after[key], child))
+        if len(out) >= 20:
+            return out[:20]
+    return out[:20]
+
+
+class Controller:
+    """Reconciles configured documents on startup, on changes, and periodically."""
+
+    def __init__(self, config: InsisterConfig) -> None:
+        self.config = config
+        self._states = {doc.name: DocumentState(config=doc) for doc in config.documents}
+        self._observer = Observer()
+        self._stop_event = threading.Event()
+        self._wake_event = threading.Event()
+        self._ready = threading.Event()
+        self._threads: list[threading.Thread] = []
+        self._pending: dict[str, threading.Timer] = {}
+        self._pending_lock = threading.Lock()
+        self._debounce_seconds = max(config.watch.debounce_ms, 0) / 1000.0
+
+    @property
+    def ready(self) -> bool:
+        return self._ready.is_set()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+        self._wake_event.set()
+        with self._pending_lock:
+            timers = list(self._pending.values())
+            self._pending.clear()
+        for timer in timers:
+            timer.cancel()
+
+    def _schedule(self, name: str) -> None:
+        if self._stop_event.is_set():
+            return
+        delay = self._debounce_seconds
+        with self._pending_lock:
+            existing = self._pending.get(name)
+            if existing is not None:
+                existing.cancel()
+            timer = threading.Timer(delay, self._run_scheduled, args=(name,))
+            timer.daemon = True
+            self._pending[name] = timer
+            timer.start()
+
+    def _run_scheduled(self, name: str) -> None:
+        with self._pending_lock:
+            current = self._pending.get(name)
+            if current is not None and not current.is_alive():
+                # Timer thread is this thread; remove marker.
+                self._pending.pop(name, None)
+        try:
+            self.reconcile_document(name, reason="watch")
+        except Exception:
+            logger.exception("reconciliation_failed", extra={"document": name, "reason": "watch"})
+
+    def _paths_for_document(self, doc: DocumentConfig) -> set[Path]:
+        # Monitor the files themselves and their parent dirs' resolved paths.
+        paths = {doc.base, doc.projection}
+        resolved: set[Path] = set()
+        for p in paths:
+            resolved.add(p)
+            import contextlib  # noqa: PLC0415
+
+            with contextlib.suppress(OSError):
+                resolved.add(p.resolve())
+        return resolved
+
+    def _document_names_for_path(self, changed: Path) -> list[str]:
+        names: list[str] = []
+        for doc in self.config.documents:
+            watched = self._paths_for_document(doc)
+            if changed in watched:
+                names.append(doc.name)
+                continue
+            # Also match by basename in watched parent dirs (events may report temp names).
+            try:
+                changed_resolved = changed.resolve()
+            except OSError:
+                changed_resolved = changed
+            if changed_resolved in watched:
+                names.append(doc.name)
+        return names
+
+    def _on_fs_event(self, event: FileSystemEvent) -> None:
+        if event.is_directory:
+            return
+        src = event.src_path
+        paths = [Path(src if isinstance(src, str) else src.decode())]
+        if isinstance(event, FileSystemMovedEvent):
+            dest = event.dest_path
+            if dest:
+                paths.append(Path(dest if isinstance(dest, str) else dest.decode()))
+
+        affected: set[str] = set()
+        for p in paths:
+            affected.update(self._document_names_for_path(p))
+            # Also map by parent dir + filename equality against configured names.
+            for doc in self.config.documents:
+                if p.name in {doc.base.name, doc.projection.name} and p.parent in (
+                    doc.base.parent,
+                    doc.projection.parent,
+                ):
+                    affected.add(doc.name)
+
+        for name in affected:
+            logger.debug("fs_event", extra={"document": name, "event_type": event.event_type})
+            self._schedule(name)
+
+    def _start_watch(self) -> None:
+        dirs: set[Path] = set()
+        for doc in self.config.documents:
+            dirs.add(doc.base.parent)
+            dirs.add(doc.projection.parent)
+
+        handler = _WatchHandler(self)
+        for directory in sorted(dirs):
+            directory.mkdir(parents=True, exist_ok=True)
+            self._observer.schedule(handler, str(directory), recursive=False)
+        self._observer.start()
+
+    def reconcile_document(self, name: str, *, reason: str) -> None:
+        state = self._states[name]
+        with state.lock:
+            self._reconcile_locked(state, reason=reason)
+
+    def _reconcile_locked(self, state: DocumentState, *, reason: str) -> None:  # noqa: PLR0911, PLR0912, PLR0915
+        doc = state.config
+        # Load base.
+        try:
+            base = _load_document_for_reconcile(doc.base, kind="base")
+        except FileNotFoundError as exc:
+            state.last_error = str(exc)
+            logger.error(
+                "base_missing",
+                extra={"document": doc.name, "reason": reason, "path": str(doc.base)},
+            )
+            raise ReconcileError(f"Base document is missing: {doc.base}") from exc
+        except DocumentError as exc:
+            state.last_error = str(exc)
+            logger.error(
+                "base_invalid",
+                extra={
+                    "document": doc.name,
+                    "reason": reason,
+                    "path": str(doc.base),
+                    "error": str(exc),
+                },
+            )
+            # Do not overwrite a valid Projection using invalid Base.
+            return
+
+        # Load projection.
+        projection_missing = False
+        projection_text_before: str | None = None
+        try:
+            projection_text_before = _read_text_if_exists(doc.projection)
+            # Suppress self-triggered watch loops for our own atomic writes.
+            if (
+                reason == "watch"
+                and projection_text_before is not None
+                and state.last_written_projection == _fingerprint_text(projection_text_before)
+            ):
+                logger.debug("projection_self_write_ignored", extra={"document": doc.name})
+                return
+            if projection_text_before is None:
+                projection_missing = True
+                projection = copy_json_compatible(base)
+            else:
+                projection = parse_projection_text(projection_text_before, doc.projection)
+        except DocumentError as exc:
+            state.last_error = str(exc)
+            logger.warning(
+                "projection_invalid",
+                extra={
+                    "document": doc.name,
+                    "reason": reason,
+                    "path": str(doc.projection),
+                    "error": str(exc),
+                },
+            )
+            # Do not silently discard unmanaged configuration.
+            # Allow transient incomplete writes to settle.
+            return
+
+        # Reconcile.
+        try:
+            reconciled = reconcile(base, projection, doc.policy)
+        except Exception as exc:
+            state.last_error = str(exc)
+            logger.error(
+                "reconcile_failed",
+                extra={"document": doc.name, "reason": reason, "error": str(exc)},
+            )
+            raise
+
+        # Avoid unnecessary writes when semantically identical.
+        # Missing projection must still be initialized from Base.
+        if projection_missing:
+            pass
+        elif semantically_equal(projection, reconciled):
+            state.last_error = None
+            logger.debug("projection_unchanged", extra={"document": doc.name, "reason": reason})
+            return
+
+        fmt = detect_format(doc.projection)
+        new_text = dumps_document(reconciled, fmt=fmt)
+
+        # If text is byte-identical, do not write.
+        if projection_text_before == new_text:
+            state.last_error = None
+            logger.debug(
+                "projection_text_unchanged", extra={"document": doc.name, "reason": reason}
+            )
+            return
+
+        # Optimistic concurrency: re-read before replace; if changed since read, retry once.
+        current_text = _read_text_if_exists(doc.projection)
+        if current_text != projection_text_before:
+            logger.info(
+                "projection_changed_during_reconcile",
+                extra={"document": doc.name, "reason": reason},
+            )
+            # Retry once with fresh state.
+            if current_text is None:
+                projection2 = copy_json_compatible(base)
+                projection_missing = True
+            else:
+                try:
+                    projection2 = parse_projection_text(current_text, doc.projection)
+                except DocumentError as exc:
+                    state.last_error = str(exc)
+                    logger.warning(
+                        "projection_invalid_retry",
+                        extra={"document": doc.name, "reason": reason, "error": str(exc)},
+                    )
+                    return
+            reconciled = reconcile(base, projection2, doc.policy)
+            new_text = dumps_document(reconciled, fmt=fmt)
+            if not projection_missing and semantically_equal(projection2, reconciled):
+                state.last_error = None
+                return
+            projection_text_before = current_text
+
+        changed_paths = _collect_diff_paths(base, projection, reconciled)
+        atomic_write_text(doc.projection, new_text)
+        state.last_written_projection = _fingerprint_text(new_text)
+        state.last_error = None
+        logger.info(
+            "projection_reconciled",
+            extra={
+                "document": doc.name,
+                "reason": reason,
+                "path": str(doc.projection),
+                "changed_paths": changed_paths,
+                "initialized": projection_missing,
+            },
+        )
+
+    def reconcile_all(self, *, reason: str) -> dict[str, Exception | None]:
+        results: dict[str, Exception | None] = {}
+        for doc in self.config.documents:
+            try:
+                self.reconcile_document(doc.name, reason=reason)
+                results[doc.name] = None
+            except Exception as exc:
+                results[doc.name] = exc
+                logger.warning(
+                    "document_reconcile_error",
+                    extra={"document": doc.name, "reason": reason, "error": str(exc)},
+                )
+        return results
+
+    def run(self) -> int:
+        """Run until stopped. Returns process exit code."""
+        logger.info(
+            "controller_starting", extra={"documents": [d.name for d in self.config.documents]}
+        )
+        self._start_watch()
+        try:
+            results = self.reconcile_all(reason="startup")
+            errors = {name: exc for name, exc in results.items() if isinstance(exc, Exception)}
+            if errors:
+                logger.warning(
+                    "initial_reconciliation_completed_with_errors",
+                    extra={"errors": list(errors)},
+                )
+            else:
+                logger.info("initial_reconciliation_completed")
+                self._ready.set()
+
+            interval = self.config.watch.reconcile_interval_seconds
+            while not self._stop_event.is_set():
+                self._wake_event.wait(timeout=interval)
+                self._wake_event.clear()
+                if self._stop_event.is_set():
+                    break
+                self.reconcile_all(reason="periodic")
+            return 0
+        finally:
+            self.stop()
+            try:
+                self._observer.stop()
+                self._observer.join(timeout=5)
+            except Exception:
+                logger.exception("observer_stop_failed")
+            logger.info("controller_stopped")
+
+    def run_once(self) -> int:
+        """Run one reconciliation pass and exit."""
+        logger.info(
+            "oneshot_starting", extra={"documents": [d.name for d in self.config.documents]}
+        )
+        results = self.reconcile_all(reason="once")
+        errors = {name: exc for name, exc in results.items() if exc is not None}
+        if errors:
+            logger.error("oneshot_completed_with_errors", extra={"errors": list(errors)})
+            return 1
+        logger.info("oneshot_completed")
+        return 0
+
+
+class _WatchHandler(FileSystemEventHandler):
+    """watchdog handler delegating to the controller."""
+
+    def __init__(self, controller: Controller) -> None:
+        super().__init__()
+        self._controller = controller
+
+    def dispatch(self, event: FileSystemEvent) -> None:
+        try:
+            self._controller._on_fs_event(event)
+        except Exception:
+            logger.exception("watch_dispatch_error")
+
+
+def copy_json_compatible(value: Any) -> Any:
+    import copy  # noqa: PLC0415
+
+    return copy.deepcopy(value)
+
+
+def parse_projection_text(text: str, path: Path) -> Any:
+    fmt = detect_format(path)
+    if text == "":
+        raise DocumentError(f"Document is empty: {path}")
+    return parse_document_text(text, fmt=fmt, source=str(path))

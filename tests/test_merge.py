@@ -1,0 +1,399 @@
+"""Tests for the reconciliation merge contract."""
+
+from __future__ import annotations
+
+import copy
+
+import pytest
+
+from insister.merge import MergePolicy, reconcile
+
+
+def test_recursive_object_union_preserves_unmanaged() -> None:
+    """Union merges managed properties and preserves unmanaged ones."""
+    base = {"a": 1, "nested": {"x": 10}}
+    projection = {"b": 2, "nested": {"y": 20}}
+
+    result = reconcile(base, projection)
+
+    assert result == {"a": 1, "b": 2, "nested": {"x": 10, "y": 20}}
+
+
+def test_object_replace_makes_subtree_authoritative() -> None:
+    """Replace on an object disallows additional properties."""
+    base = {"managed": {"a": 1}}
+    projection = {"managed": {"a": 999, "extra": "keep?"}, "other": True}
+    policy = MergePolicy(overrides={"/managed": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"managed": {"a": 1}, "other": True}
+
+
+def test_array_union_preserves_existing_and_appends_missing() -> None:
+    """Array union keeps projection items and appends missing base items in base order."""
+    base = {"items": [1, 2, 3]}
+    projection = {"items": [3, 99, 1]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [3, 99, 1, 2]}
+
+
+def test_array_union_does_not_reorder_existing() -> None:
+    """Array union must not unnecessarily reorder existing projection elements."""
+    base = {"items": ["a", "b", "c"]}
+    projection = {"items": ["c", "a"]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": ["c", "a", "b"]}
+
+
+def test_array_union_restores_removed_mandatory_elements() -> None:
+    """Mandatory elements removed from projection are restored."""
+    base = {"items": [{"id": 1}, {"id": 2}]}
+    projection = {"items": [{"id": 1}]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [{"id": 1}, {"id": 2}]}
+
+
+def test_array_union_allows_additional_elements() -> None:
+    """Projection may contain additional unmanaged array elements."""
+    base = {"items": ["required"]}
+    projection = {"items": ["user-added", "required", "another"]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": ["user-added", "required", "another"]}
+
+
+def test_array_union_does_not_introduce_duplicates() -> None:
+    """Repeated reconciliation must not add duplicate mandatory elements."""
+    base = {"items": [1, 2]}
+    projection = {"items": [1, 2, 3]}
+
+    once = reconcile(base, projection)
+    twice = reconcile(base, once)
+
+    assert once == {"items": [1, 2, 3]}
+    assert twice == once
+
+
+def test_array_union_preserves_existing_duplicates() -> None:
+    """Existing duplicate elements in projection are preserved."""
+    base = {"items": ["a"]}
+    projection = {"items": ["a", "a", "b"]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": ["a", "a", "b"]}
+
+
+def test_array_replace_uses_exact_base_contents_and_order() -> None:
+    """Replace on arrays makes the array exactly match Base."""
+    base = {"ports": [80, 443]}
+    projection = {"ports": [8080, 443, 80, 80]}
+    policy = MergePolicy(overrides={"/ports": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"ports": [80, 443]}
+
+
+def test_scalar_replace() -> None:
+    """Scalar values are replaced by Base."""
+    base = {"name": "base", "count": 2, "enabled": True, "gone": None}
+    projection = {"name": "proj", "count": 99, "enabled": False, "gone": "nope"}
+
+    result = reconcile(base, projection)
+
+    assert result == base
+
+
+def test_null_value_is_managed() -> None:
+    """Null is a supported value and can be enforced."""
+    base = {"value": None}
+    projection = {"value": "something"}
+
+    result = reconcile(base, projection)
+
+    assert result == {"value": None}
+
+
+def test_type_conflict_base_takes_precedence() -> None:
+    """When types differ at the same location, Base wins."""
+    base = {"node": {"a": 1}}
+    projection = {"node": ["was", "a", "list"]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"node": {"a": 1}}
+
+
+def test_type_conflict_scalar_to_object() -> None:
+    """Base object replaces projection scalar on type conflict."""
+    base = {"node": "string"}
+    projection = {"node": {"nested": True}}
+
+    result = reconcile(base, projection)
+
+    assert result == {"node": "string"}
+
+
+def test_nested_overrides() -> None:
+    """Nested path overrides apply to the targeted subtree only."""
+    base = {
+        "agents": {
+            "entries": {
+                "socrates": {
+                    "tools": {"allow": ["read"]},
+                    "config": {"temperature": 0},
+                }
+            }
+        }
+    }
+    projection = {
+        "agents": {
+            "entries": {
+                "socrates": {
+                    "tools": {"allow": ["read", "write"], "deny": ["exec"]},
+                    "config": {"temperature": 1, "top_p": 0.9},
+                }
+            }
+        }
+    }
+    policy = MergePolicy(overrides={"/agents/entries/socrates/tools/allow": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "agents": {
+            "entries": {
+                "socrates": {
+                    "tools": {"allow": ["read"], "deny": ["exec"]},
+                    "config": {"temperature": 0, "top_p": 0.9},
+                }
+            }
+        }
+    }
+
+
+def test_json_pointer_escaping() -> None:
+    """JSON Pointer tokens escape ~ and / per RFC 6901."""
+    base = {"a/b": {"c~d": 1}}
+    projection = {"a/b": {"c~d": 2, "keep": True}}
+    policy = MergePolicy(overrides={"/a~1b/c~0d": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"a/b": {"c~d": 1, "keep": True}}
+
+
+def test_structural_equality_for_compound_array_elements() -> None:
+    """Compound array elements are matched structurally."""
+    base = {"items": [{"a": 1, "b": {"c": 2}}]}
+    projection = {"items": [{"b": {"c": 2}, "a": 1}, {"extra": True}]}
+
+    result = reconcile(base, projection)
+
+    # Structurally equal element is already present; no duplicate added.
+    assert result == {"items": [{"b": {"c": 2}, "a": 1}, {"extra": True}]}
+
+
+def test_boolean_not_equal_to_numeric_in_arrays() -> None:
+    """Booleans must not be treated as numeric values in array membership."""
+    base = {"items": [True, False]}
+    projection = {"items": [1, 0]}
+
+    result = reconcile(base, projection)
+
+    # 1 and 0 remain (unmanaged) and True/False are mandatory missing elements.
+    assert result == {"items": [1, 0, True, False]}
+
+
+def test_boolean_not_equal_to_numeric_true_false_variants() -> None:
+    """No boolean/numeric conflation in either direction."""
+    base = {"items": [1, 0]}
+    projection = {"items": [True, False]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [True, False, 1, 0]}
+
+
+def test_array_union_with_nested_objects_and_arrays() -> None:
+    """Nested compound elements use structural matching."""
+    base = {"items": [[1, {"x": True}], {"k": [2, 3]}]}
+    projection = {"items": [{"k": [2, 3]}]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [{"k": [2, 3]}, [1, {"x": True}]]}
+
+
+def test_input_immutability() -> None:
+    """Reconciliation must not mutate caller-owned input documents."""
+    base = {"nested": {"a": 1}, "items": [1, {"x": 2}]}
+    projection = {"nested": {"b": 2}, "items": [3], "extra": {"keep": True}}
+    base_before = copy.deepcopy(base)
+    projection_before = copy.deepcopy(projection)
+
+    _ = reconcile(base, projection)
+
+    assert base == base_before
+    assert projection == projection_before
+
+
+def test_reconciliation_idempotence() -> None:
+    """Applying reconciliation twice yields the same result."""
+    base = {"a": 1, "arr": [1, 2], "nested": {"x": True}}
+    projection = {"a": 9, "arr": [2, 99], "nested": {"x": False, "y": "ok"}, "user": 1}
+    policy = MergePolicy(overrides={"/arr": "union"})
+
+    once = reconcile(base, projection, policy)
+    twice = reconcile(base, once, policy)
+
+    assert twice == once
+
+
+def test_ownership_transition_as_specified() -> None:
+    """Ownership lifecycle follows the contract."""
+    # 1. An unmanaged value exists in Projection.
+    projection = {"feature": {"enabled": False, "mode": "local"}}
+    base_empty: dict[str, object] = {}
+
+    step1 = reconcile(base_empty, projection)
+    assert step1 == {"feature": {"enabled": False, "mode": "local"}}
+
+    # 2. The value is added to Base.
+    base_owned = {"feature": {"enabled": True}}
+    # 3. Projection becomes declaratively managed.
+    step3 = reconcile(base_owned, step1)
+    assert step3 == {"feature": {"enabled": True, "mode": "local"}}
+
+    # 4. The value is removed from Base.
+    step4 = reconcile(base_empty, step3)
+    # 5. The current value remains in Projection.
+    assert step4 == {"feature": {"enabled": True, "mode": "local"}}
+
+    # 6. The application can subsequently modify or remove it.
+    app_modified = {"feature": {"enabled": False, "mode": "local"}}
+    step6 = reconcile(base_empty, app_modified)
+    assert step6 == {"feature": {"enabled": False, "mode": "local"}}
+
+    app_removed = {"feature": {"mode": "local"}}
+    step6b = reconcile(base_empty, app_removed)
+    assert step6b == {"feature": {"mode": "local"}}
+
+
+def test_value_originated_exclusively_in_base() -> None:
+    """Values introduced by Base remain after Base release (but are now unmanaged)."""
+    base = {"injected": {"flag": True}}
+    projection: dict[str, object] = {}
+
+    managed = reconcile(base, projection)
+    assert managed == {"injected": {"flag": True}}
+
+    released = reconcile({}, managed)
+    assert released == {"injected": {"flag": True}}
+
+    # Now unmanaged: app can remove it.
+    removed = reconcile({}, {"other": 1})
+    assert removed == {"other": 1}
+
+
+def test_replace_on_scalar_value() -> None:
+    """Scalar replace is the only supported scalar strategy."""
+    base = {"v": 42}
+    projection = {"v": "old"}
+    policy = MergePolicy(overrides={"/v": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"v": 42}
+
+
+def test_union_on_scalar_is_rejected() -> None:
+    """Scalars do not support union."""
+    base = {"v": 1}
+    projection = {"v": 2}
+    policy = MergePolicy(overrides={"/v": "union"})
+
+    with pytest.raises(ValueError, match=r"scalar|union"):
+        reconcile(base, projection, policy)
+
+
+def test_unknown_strategy_is_rejected() -> None:
+    """Invalid strategy names are rejected."""
+    base = {"v": 1}
+    projection = {"v": 2}
+    policy = MergePolicy(overrides={"/v": "merge"})
+
+    with pytest.raises(ValueError, match=r"strategy|merge"):
+        reconcile(base, projection, policy)
+
+
+def test_invalid_json_pointer_is_rejected() -> None:
+    """Invalid JSON Pointer paths are rejected."""
+    base = {"v": 1}
+    projection = {"v": 2}
+    policy = MergePolicy(overrides={"not-a-pointer": "replace"})
+
+    with pytest.raises(ValueError, match=r"JSON Pointer|pointer"):
+        reconcile(base, projection, policy)
+
+
+def test_contradictory_nested_override_under_replace_is_rejected() -> None:
+    """An override under a replaced parent is unreachable/contradictory."""
+    base = {"a": {"b": [1]}}
+    projection = {"a": {"b": [2]}}
+    policy = MergePolicy(overrides={"/a": "replace", "/a/b": "union"})
+
+    with pytest.raises(ValueError, match=r"contradict|unreachable|replace"):
+        reconcile(base, projection, policy)
+
+
+def test_root_replace_makes_whole_document_authoritative() -> None:
+    """Root replace means the whole projection is Base."""
+    base = {"a": 1}
+    projection = {"a": 2, "extra": True}
+    policy = MergePolicy(overrides={"": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"a": 1}
+
+
+def test_empty_base_preserves_projection() -> None:
+    """An empty base releases nothing and preserves existing projection."""
+    result = reconcile({}, {"keep": {"nested": [1, 2]}})
+    assert result == {"keep": {"nested": [1, 2]}}
+
+
+def test_empty_projection_is_filled_from_base() -> None:
+    """Missing/empty projection values are filled from base."""
+    result = reconcile({"a": 1, "b": [2]}, {})
+    assert result == {"a": 1, "b": [2]}
+
+
+def test_deeply_nested_type_conflict() -> None:
+    """Type conflict deep in the tree is resolved in favor of Base."""
+    base = {"a": {"b": {"c": [1]}}}
+    projection = {"a": {"b": {"c": {"was": "object"}}}}
+
+    result = reconcile(base, projection)
+
+    assert result == {"a": {"b": {"c": [1]}}}
+
+
+def test_array_union_structural_equal_nested_object_not_duplicated() -> None:
+    """Structurally equal nested objects are not appended again."""
+    base = {"items": [{"k": [1, 2], "m": {"x": True}}]}
+    projection = {"items": [{"m": {"x": True}, "k": [1, 2]}]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [{"m": {"x": True}, "k": [1, 2]}]}

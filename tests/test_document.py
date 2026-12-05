@@ -1,0 +1,77 @@
+"""Tests for document parsing and serialization."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from insister.document import DocumentError, dumps_document, load_document, parse_document_text
+
+
+def test_load_json_document(tmp_path: Path) -> None:
+    path = tmp_path / "a.json"
+    path.write_text('{"a": 1, "b": [true, null]}', encoding="utf-8")
+    assert load_document(path) == {"a": 1, "b": [True, None]}
+
+
+def test_load_json5_document(tmp_path: Path) -> None:
+    path = tmp_path / "a.json5"
+    path.write_text("{a: 1, // comment\n b: 2,}", encoding="utf-8")
+    assert load_document(path) == {"a": 1, "b": 2}
+
+
+def test_load_yaml_document(tmp_path: Path) -> None:
+    path = tmp_path / "a.yaml"
+    path.write_text("a: 1\nb:\n  - true\n  - null\n", encoding="utf-8")
+    assert load_document(path) == {"a": 1, "b": [True, None]}
+
+
+def test_reject_duplicate_json_keys(tmp_path: Path) -> None:
+    path = tmp_path / "a.json"
+    path.write_text('{"a": 1, "a": 2}', encoding="utf-8")
+    with pytest.raises(DocumentError, match=r"Duplicate"):
+        load_document(path)
+
+
+def test_reject_duplicate_yaml_keys(tmp_path: Path) -> None:
+    path = tmp_path / "a.yaml"
+    path.write_text("a: 1\na: 2\n", encoding="utf-8")
+    with pytest.raises(DocumentError, match=r"Duplicate"):
+        load_document(path)
+
+
+def test_reject_non_string_yaml_key(tmp_path: Path) -> None:
+    path = tmp_path / "a.yaml"
+    path.write_text("1: two\n", encoding="utf-8")
+    with pytest.raises(DocumentError, match=r"non-string"):
+        load_document(path)
+
+
+def test_reject_unsupported_yaml_tag(tmp_path: Path) -> None:
+    path = tmp_path / "a.yaml"
+    path.write_text("a: !!python/tuple [1, 2]\n", encoding="utf-8")
+    with pytest.raises(DocumentError):
+        load_document(path)
+
+
+def test_reject_yaml_datetime_as_ambiguous() -> None:
+    # PyYAML parses timestamps into datetime objects, which are not JSON-compatible.
+    with pytest.raises(DocumentError, match=r"unsupported|datetime"):
+        parse_document_text("a: 2024-01-01\n", fmt="yaml", source="test")
+
+
+def test_reject_non_finite_numbers() -> None:
+    with pytest.raises(DocumentError, match=r"non-finite|unsupported"):
+        parse_document_text("a: .inf\n", fmt="yaml", source="test")
+
+
+def test_reject_multi_document_yaml() -> None:
+    with pytest.raises(DocumentError, match=r"multi-document"):
+        parse_document_text("---\na: 1\n---\nb: 2\n", fmt="yaml", source="test")
+
+
+def test_dump_yaml_round_trip() -> None:
+    data = {"a": 1, "b": [True, None, "x"]}
+    text = dumps_document(data, fmt="yaml")
+    assert parse_document_text(text, fmt="yaml", source="rt") == data

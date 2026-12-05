@@ -1,0 +1,158 @@
+"""Document loading, serialization, and semantic comparison."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import json5
+import yaml
+
+from insister.merge import _json_equal, _validate_document
+
+JsonValue = Any
+
+SUPPORTED_SUFFIXES = {".json": "json", ".json5": "json5", ".yaml": "yaml", ".yml": "yaml"}
+
+
+class DocumentError(ValueError):
+    """Raised when a document cannot be parsed or is unsupported."""
+
+
+def detect_format(path: Path) -> str:
+    """Detect document format from file suffix."""
+    fmt = SUPPORTED_SUFFIXES.get(path.suffix.lower())
+    if fmt is None:
+        raise DocumentError(
+            f"Unsupported document format for {path.name!r}; supported: .json, .json5, .yaml, .yml"
+        )
+    return fmt
+
+
+def _json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    obj: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in obj:
+            raise DocumentError(f"Duplicate JSON object key: {key!r}")
+        obj[key] = value
+    return obj
+
+
+def _load_json(text: str, *, json5_mode: bool) -> JsonValue:
+    try:
+        if json5_mode:
+            # json5.loads supports object_hook/object_pairs_hook via same API as json.loads.
+            return json5.loads(text, object_pairs_hook=_json_object_pairs_hook)  # type: ignore[arg-type]
+        return json.loads(text, object_pairs_hook=_json_object_pairs_hook)
+    except DocumentError:
+        raise
+    except Exception as exc:
+        kind = "JSON5" if json5_mode else "JSON"
+        raise DocumentError(f"Invalid {kind} document: {exc}") from exc
+
+
+class _DuplicateKeySafeLoader(yaml.SafeLoader):
+    """YAML loader that rejects duplicate mapping keys."""
+
+
+def _construct_mapping(
+    loader: _DuplicateKeySafeLoader, node: yaml.nodes.MappingNode, deep: bool = False
+) -> dict[str, Any]:
+    mapping: dict[str, Any] = {}
+    for key_node, value_node in node.value:
+        key = loader.construct_object(key_node, deep=deep)
+        if not isinstance(key, str):
+            raise DocumentError(
+                f"Unsupported non-string YAML mapping key: {key!r} ({type(key).__name__})"
+            )
+        if key in mapping:
+            raise DocumentError(f"Duplicate YAML mapping key: {key!r}")
+        value = loader.construct_object(value_node, deep=deep)
+        mapping[key] = value
+    return mapping
+
+
+_DuplicateKeySafeLoader.add_constructor(
+    yaml.resolver.BaseResolver.DEFAULT_MAPPING_TAG,
+    _construct_mapping,
+)
+
+
+def _load_yaml(text: str) -> JsonValue:
+    try:
+        loader = _DuplicateKeySafeLoader(text)
+        try:
+            # Reject multi-document YAML streams explicitly.
+            data = loader.get_data() if loader.check_data() else None  # type: ignore[no-untyped-call]
+            if loader.check_data():  # type: ignore[no-untyped-call]
+                raise DocumentError("YAML multi-document streams are not supported")
+        finally:
+            loader.dispose()
+    except DocumentError:
+        raise
+    except yaml.YAMLError as exc:
+        raise DocumentError(f"Invalid YAML document: {exc}") from exc
+    except Exception as exc:
+        raise DocumentError(f"Invalid YAML document: {exc}") from exc
+    return data
+
+
+def parse_document_text(text: str, *, fmt: str, source: str = "<document>") -> JsonValue:
+    """Parse document text into a JSON-compatible Python value."""
+    if fmt == "json":
+        data = _load_json(text, json5_mode=False)
+    elif fmt == "json5":
+        data = _load_json(text, json5_mode=True)
+    elif fmt == "yaml":
+        data = _load_yaml(text)
+    else:
+        raise DocumentError(f"Unsupported format: {fmt!r}")
+
+    try:
+        _validate_document(data, name=source)
+    except ValueError as exc:
+        raise DocumentError(str(exc)) from exc
+    return data
+
+
+def load_document(path: Path) -> JsonValue:
+    """Load and validate a structured document from disk."""
+    fmt = detect_format(path)
+    try:
+        text = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise DocumentError(f"Cannot read {path}: {exc}") from exc
+
+    if text == "":
+        raise DocumentError(f"Document is empty: {path}")
+    return parse_document_text(text, fmt=fmt, source=str(path))
+
+
+def dumps_document(data: JsonValue, *, fmt: str) -> str:
+    """Serialize a JSON-compatible value to the requested format."""
+    _validate_document(data, name="document")
+    if fmt == "json":
+        return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if fmt == "json5":
+        # JSON5 is a superset of JSON; emit JSON (valid JSON5) for stability.
+        return json.dumps(data, ensure_ascii=False, indent=2) + "\n"
+    if fmt == "yaml":
+        dumped = yaml.safe_dump(
+            data,
+            allow_unicode=True,
+            sort_keys=False,
+            default_flow_style=False,
+            width=100,
+        )
+        if not dumped.endswith("\n"):
+            dumped += "\n"
+        return dumped
+    raise DocumentError(f"Unsupported format: {fmt!r}")
+
+
+def semantically_equal(left: JsonValue, right: JsonValue) -> bool:
+    """Return True when two documents are semantically identical."""
+    return _json_equal(left, right)

@@ -1,0 +1,167 @@
+"""Tests for controller configuration loading and validation."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from insister.config import ConfigError, load_config
+
+
+def _write(tmp_path: Path, name: str, content: str) -> Path:
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    return path
+
+
+def test_load_valid_config(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: openclaw
+    base: /config/openclaw.yaml
+    projection: /shared/openclaw.json
+    policy:
+      overrides:
+        /mcp/servers: replace
+watch:
+  debounce_ms: 100
+  reconcile_interval_seconds: 5
+""",
+    )
+
+    config = load_config(cfg)
+
+    assert len(config.documents) == 1
+    doc = config.documents[0]
+    assert doc.name == "openclaw"
+    assert doc.base == Path("/config/openclaw.yaml")
+    assert doc.projection == Path("/shared/openclaw.json")
+    assert doc.policy.overrides == {"/mcp/servers": "replace"}
+    assert config.watch.debounce_ms == 100
+    assert config.watch.reconcile_interval_seconds == 5
+
+
+def test_unknown_option_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: a
+    base: a.yaml
+    projection: b.yaml
+unexpected: true
+""",
+    )
+    with pytest.raises(ConfigError, match=r"unknown|unexpected"):
+        load_config(cfg)
+
+
+def test_invalid_strategy_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: a
+    base: a.yaml
+    projection: b.yaml
+    policy:
+      overrides:
+        /x: append
+""",
+    )
+    with pytest.raises(ConfigError, match=r"strategy|append"):
+        load_config(cfg)
+
+
+def test_invalid_path_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: a
+    base: a.yaml
+    projection: b.yaml
+    policy:
+      overrides:
+        no-slash: replace
+""",
+    )
+    with pytest.raises(ConfigError, match=r"JSON Pointer|pointer|path"):
+        load_config(cfg)
+
+
+def test_duplicate_document_names_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: same
+    base: a.yaml
+    projection: a.out.yaml
+  - name: same
+    base: b.yaml
+    projection: b.out.yaml
+""",
+    )
+    with pytest.raises(ConfigError, match=r"duplicate|name"):
+        load_config(cfg)
+
+
+def test_conflicting_projection_paths_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: a
+    base: a.yaml
+    projection: /shared/out.yaml
+  - name: b
+    base: b.yaml
+    projection: /shared/out.yaml
+""",
+    )
+    with pytest.raises(ConfigError, match=r"conflict|duplicate|projection"):
+        load_config(cfg)
+
+
+def test_base_and_projection_same_path_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: a
+    base: /shared/same.yaml
+    projection: /shared/same.yaml
+""",
+    )
+    with pytest.raises(ConfigError, match=r"conflict|same"):
+        load_config(cfg)
+
+
+def test_contradictory_nested_overrides_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        """
+documents:
+  - name: a
+    base: a.yaml
+    projection: b.yaml
+    policy:
+      overrides:
+        /a: replace
+        /a/b: union
+""",
+    )
+    with pytest.raises(ConfigError, match=r"contradict|unreachable|replace"):
+        load_config(cfg)
