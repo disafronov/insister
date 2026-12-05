@@ -104,7 +104,8 @@ class Controller:
 
     @property
     def ready(self) -> bool:
-        return self._ready.is_set()
+        # Readiness is never reported after shutdown has started.
+        return self._ready.is_set() and not self._stop_event.is_set()
 
     def _refresh_ready(self) -> None:
         # Never publish readiness after shutdown has started.
@@ -119,11 +120,15 @@ class Controller:
             else:
                 self._ready.clear()
 
-    def stop(self) -> None:
-        with self._ready_lock:
-            self._stop_event.set()
-            self._ready.clear()
+    def request_stop(self) -> None:
+        """Request shutdown without taking locks (safe for signal handlers)."""
+        self._stop_event.set()
         self._wake_event.set()
+
+    def stop(self) -> None:
+        self.request_stop()
+        with self._ready_lock:
+            self._ready.clear()
         with self._pending_lock:
             timers = list(self._pending.values())
             self._pending.clear()
