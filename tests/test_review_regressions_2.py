@@ -305,7 +305,7 @@ def test_non_string_yaml_key_does_not_leak_secret(tmp_path: Path) -> None:
     assert "Unsupported non-string YAML mapping key" in msg
 
 
-def test_request_stop_safe_when_ready_lock_held(tmp_path: Path) -> None:
+def test_signal_stop_flag_safe_when_ready_lock_held(tmp_path: Path) -> None:
     base = tmp_path / "base.json"
     projection = tmp_path / "projection.json"
     cfg = tmp_path / "insister.yaml"
@@ -317,8 +317,9 @@ def test_request_stop_safe_when_ready_lock_held(tmp_path: Path) -> None:
     assert controller.run_once() == 0
 
     # Simulate SIGTERM handler interrupting code that holds readiness lock.
+    # Handler performs only a plain attribute write (no locks, no Event.set()).
     with controller._ready_lock:
-        controller.request_stop()
+        controller._stop_requested = True
 
-    assert controller._stop_event.is_set()
+    assert controller.stop_requested is True
     assert controller.ready is False

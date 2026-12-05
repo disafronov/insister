@@ -128,8 +128,8 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
 
     def _handle_signal(signum: int, _frame: Any) -> None:
         LOG.info("signal_received", extra={"signal": signum})
-        # Signal-handler safe: do not take locks that may be held by interrupted code.
-        controller.request_stop()
+        # Signal-handler safe: plain attribute write only (no locks, no Event.set()).
+        controller._stop_requested = True
 
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
@@ -139,9 +139,9 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
 
         def _sync_readiness() -> None:
             was_ready = False
-            while not controller._stop_event.is_set():
+            while not controller.stop_requested:
                 is_ready = controller.ready
-                if is_ready and not was_ready and not controller._stop_event.is_set():
+                if is_ready and not was_ready and not controller.stop_requested:
                     try:
                         _write_readiness_file(readiness_file)
                         LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
