@@ -330,7 +330,7 @@ Recommended:
 
 Notes:
 
-- Insister creates a missing Projection file with mode `0644` by default (then enforces managed content). Existing file permissions are preserved on overwrite.
+- Insister creates a missing Projection file with mode `0600` by default (then enforces managed content). Existing file permissions are preserved on overwrite.
 - The published image runs as non-root UID/GID `10001:10001` by default; examples may use an explicit UID/GID to match the application image.
 
 ## Error and recovery behavior

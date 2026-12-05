@@ -106,6 +106,10 @@ class Controller:
         return self._ready.is_set()
 
     def _refresh_ready(self) -> None:
+        # Never publish readiness after shutdown has started.
+        if self._stop_event.is_set():
+            self._ready.clear()
+            return
         if self._states and all(
             s.last_success and s.last_error is None for s in self._states.values()
         ):
@@ -178,6 +182,9 @@ class Controller:
     def _on_fs_event(self, event: FileSystemEvent) -> None:
         if event.is_directory:
             return
+        # Ignore non-mutating events (e.g. read/open/close-no-write) to avoid loops.
+        if event.event_type in {"opened", "closed_no_write"}:
+            return
         src = event.src_path
         paths = [Path(src if isinstance(src, str) else src.decode())]
         if isinstance(event, FileSystemMovedEvent):
@@ -214,11 +221,18 @@ class Controller:
 
     def reconcile_document(self, name: str, *, reason: str) -> None:
         state = self._states[name]
-        try:
-            with state.lock:
+        with state.lock:
+            try:
                 self._reconcile_locked(state, reason=reason)
-        finally:
-            self._refresh_ready()
+            except Exception as exc:
+                state.last_error = str(exc)
+                state.last_success = False
+                self._refresh_ready()
+                raise
+            else:
+                state.last_error = None
+                state.last_success = True
+                self._refresh_ready()
 
     def _reconcile_locked(self, state: DocumentState, *, reason: str) -> None:  # noqa: PLR0912, PLR0915
         doc = state.config
@@ -226,16 +240,12 @@ class Controller:
         try:
             base = _load_document_for_reconcile(doc.base, kind="base")
         except FileNotFoundError as exc:
-            state.last_error = str(exc)
-            state.last_success = False
             logger.error(
                 "base_missing",
                 extra={"document": doc.name, "reason": reason, "path": str(doc.base)},
             )
             raise ReconcileError(f"Base document is missing: {doc.base}") from exc
         except DocumentError as exc:
-            state.last_error = str(exc)
-            state.last_success = False
             logger.error(
                 "base_invalid",
                 extra={
@@ -259,8 +269,6 @@ class Controller:
             else:
                 projection = parse_projection_text(projection_text_before, doc.projection)
         except DocumentError as exc:
-            state.last_error = str(exc)
-            state.last_success = False
             logger.warning(
                 "projection_invalid",
                 extra={
@@ -280,8 +288,6 @@ class Controller:
         try:
             reconciled = reconcile(base, projection, doc.policy)
         except Exception as exc:
-            state.last_error = str(exc)
-            state.last_success = False
             logger.error(
                 "reconcile_failed",
                 extra={"document": doc.name, "reason": reason, "error": str(exc)},
@@ -293,8 +299,6 @@ class Controller:
         if projection_missing:
             pass
         elif semantically_equal(projection, reconciled):
-            state.last_error = None
-            state.last_success = True
             logger.debug("projection_unchanged", extra={"document": doc.name, "reason": reason})
             return
 
@@ -303,8 +307,6 @@ class Controller:
 
         # If text is byte-identical, do not write.
         if projection_text_before == new_text:
-            state.last_error = None
-            state.last_success = True
             logger.debug(
                 "projection_text_unchanged", extra={"document": doc.name, "reason": reason}
             )
@@ -326,8 +328,6 @@ class Controller:
                         assert current_text is not None
                         projection = parse_projection_text(current_text, doc.projection)
                     except DocumentError as exc:
-                        state.last_error = str(exc)
-                        state.last_success = False
                         logger.warning(
                             "projection_invalid_retry",
                             extra={"document": doc.name, "reason": reason, "error": str(exc)},
@@ -338,8 +338,6 @@ class Controller:
                 reconciled = reconcile(base, projection, doc.policy)
                 new_text = dumps_document(reconciled, fmt=fmt)
                 if not projection_missing and semantically_equal(projection, reconciled):
-                    state.last_error = None
-                    state.last_success = True
                     logger.debug(
                         "projection_unchanged_after_retry",
                         extra={"document": doc.name, "reason": reason},
@@ -351,19 +349,17 @@ class Controller:
                 if latest_text != projection_text_before:
                     if attempt == 0:
                         continue
-                    state.last_error = "Projection changed concurrently; will retry later"
-                    state.last_success = False
                     logger.warning(
                         "projection_retry_abandoned",
                         extra={"document": doc.name, "reason": reason},
                     )
-                    return
+                    raise ReconcileError(
+                        f"Projection changed concurrently during reconciliation: {doc.projection}"
+                    )
             break
 
         changed_paths = _collect_diff_paths(base, projection, reconciled)
         atomic_write_text(doc.projection, new_text)
-        state.last_error = None
-        state.last_success = True
         logger.info(
             "projection_reconciled",
             extra={

@@ -40,13 +40,12 @@ def _json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
 
 
 def _safe_json_error(exc: Exception) -> str:
+    """Return a sanitized JSON/JSON5 parse error without raw content."""
     if isinstance(exc, json.JSONDecodeError):
+        # msg is a parser category, not document content.
         return f"{exc.msg} (line {exc.lineno}, column {exc.colno})"
-    name = type(exc).__name__
-    msg = str(exc).splitlines()[0] if str(exc) else name
-    if len(msg) > 200:
-        msg = msg[:200] + "..."
-    return f"{name}: {msg}"
+    # Do not include parser-provided message text; it may contain config fragments.
+    return type(exc).__name__
 
 
 def _load_json(text: str, *, json5_mode: bool) -> JsonValue:
@@ -56,10 +55,12 @@ def _load_json(text: str, *, json5_mode: bool) -> JsonValue:
             return json5.loads(text, object_pairs_hook=_json_object_pairs_hook)  # type: ignore[arg-type]
         return json.loads(text, object_pairs_hook=_json_object_pairs_hook)
     except DocumentError:
+        # Our own validation errors (no raw parser fragment).
         raise
     except Exception as exc:
         kind = "JSON5" if json5_mode else "JSON"
-        raise DocumentError(f"Invalid {kind} document: {_safe_json_error(exc)}") from exc
+        # Chain suppressed: original parser exception may contain document fragments.
+        raise DocumentError(f"Invalid {kind} document: {_safe_json_error(exc)}") from None
 
 
 class _DuplicateKeySafeLoader(yaml.SafeLoader):
@@ -90,17 +91,14 @@ _DuplicateKeySafeLoader.add_constructor(
 
 
 def _safe_yaml_error(exc: Exception) -> str:
+    """Return a sanitized YAML parse error without raw content."""
     if isinstance(exc, yaml.MarkedYAMLError):
-        problem = exc.problem or type(exc).__name__
         mark = exc.problem_mark or exc.context_mark
         if mark is not None:
-            return f"{problem} (line {mark.line + 1}, column {mark.column + 1})"
-        return str(problem)
-    name = type(exc).__name__
-    msg = str(exc).splitlines()[0] if str(exc) else name
-    if len(msg) > 200:
-        msg = msg[:200] + "..."
-    return f"{name}: {msg}"
+            return f"parse error (line {mark.line + 1}, column {mark.column + 1})"
+        return "parse error"
+    # Do not include parser-provided message text; it may contain config fragments.
+    return type(exc).__name__
 
 
 def _load_yaml(text: str) -> JsonValue:
@@ -116,9 +114,10 @@ def _load_yaml(text: str) -> JsonValue:
     except DocumentError:
         raise
     except yaml.YAMLError as exc:
-        raise DocumentError(f"Invalid YAML document: {_safe_yaml_error(exc)}") from exc
+        # Chain suppressed: original parser exception may contain document fragments.
+        raise DocumentError(f"Invalid YAML document: {_safe_yaml_error(exc)}") from None
     except Exception as exc:
-        raise DocumentError(f"Invalid YAML document: {_safe_yaml_error(exc)}") from exc
+        raise DocumentError(f"Invalid YAML document: {_safe_yaml_error(exc)}") from None
     return data
 
 
