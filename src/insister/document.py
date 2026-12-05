@@ -34,7 +34,7 @@ def _json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     obj: dict[str, Any] = {}
     for key, value in pairs:
         if key in obj:
-            raise DocumentError(f"Duplicate JSON object key: {key!r}")
+            raise DocumentError("Duplicate JSON object key")
         obj[key] = value
     return obj
 
@@ -75,10 +75,10 @@ def _construct_mapping(
         key = loader.construct_object(key_node, deep=deep)
         if not isinstance(key, str):
             raise DocumentError(
-                f"Unsupported non-string YAML mapping key: {key!r} ({type(key).__name__})"
+                f"Unsupported non-string YAML mapping key (type {type(key).__name__})"
             )
         if key in mapping:
-            raise DocumentError(f"Duplicate YAML mapping key: {key!r}")
+            raise DocumentError("Duplicate YAML mapping key")
         value = loader.construct_object(value_node, deep=deep)
         mapping[key] = value
     return mapping
