@@ -98,6 +98,9 @@ def _cmd_health(readiness_file: Path) -> int:
 
 
 def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None) -> int:
+    # Never trust a stale readiness file from a previous run.
+    _remove_readiness_file(readiness_file)
+
     try:
         config = load_config(config_path)
     except ConfigError as exc:
@@ -110,7 +113,17 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     if once:
         code = controller.run_once()
         if code == 0 and readiness_file is not None:
-            _write_readiness_file(readiness_file)
+            try:
+                _write_readiness_file(readiness_file)
+            except OSError as exc:
+                LOG.error(
+                    "readiness_file_write_failed",
+                    extra={"path": str(readiness_file), "error": str(exc)},
+                )
+                _remove_readiness_file(readiness_file)
+                return 1
+        else:
+            _remove_readiness_file(readiness_file)
         return code
 
     def _handle_signal(signum: int, _frame: Any) -> None:
@@ -120,19 +133,14 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     signal.signal(signal.SIGTERM, _handle_signal)
     signal.signal(signal.SIGINT, _handle_signal)
 
-    # Write readiness file after initial pass completes. Controller sets ready internally.
-    # We poll briefly in a watcher thread.
     readiness_thread: threading.Thread | None = None
     if readiness_file is not None:
-        _remove_readiness_file(readiness_file)
 
         def _sync_readiness() -> None:
             was_ready = False
             while not controller._stop_event.is_set():
                 is_ready = controller.ready
                 if is_ready and not was_ready:
-                    if controller._stop_event.is_set():
-                        break
                     try:
                         _write_readiness_file(readiness_file)
                         LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
@@ -148,7 +156,7 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
                     LOG.warning("readiness_file_removed", extra={"path": str(readiness_file)})
                     was_ready = False
                 controller._stop_event.wait(timeout=0.2)
-            # Final cleanup is handled in finally block.
+            # Final cleanup is performed by the main thread after join.
 
         readiness_thread = threading.Thread(target=_sync_readiness, daemon=True)
         readiness_thread.start()
@@ -157,9 +165,9 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
         return controller.run()
     finally:
         controller.stop()
-        _remove_readiness_file(readiness_file)
         if readiness_thread is not None:
             readiness_thread.join(timeout=2)
+        _remove_readiness_file(readiness_file)
 
 
 def main(argv: list[str] | None = None) -> int:

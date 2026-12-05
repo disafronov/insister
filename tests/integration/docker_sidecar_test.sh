@@ -2,20 +2,32 @@
 set -euo pipefail
 
 IMAGE="${IMAGE:-insister:test}"
+APP_IMAGE="${APP_IMAGE:-python:3.12-alpine}"
+PREFIX="insister-it-$$"
+SHARED_VOL="${PREFIX}-shared"
+STATE_VOL="${PREFIX}-state"
+INSISTER_CTR="${PREFIX}-insister"
+APP_CTR="${PREFIX}-app"
 TMPDIR="$(mktemp -d)"
+
 cleanup() {
-  docker rm -f insister-test >/dev/null 2>&1 || true
+  docker rm -f "$INSISTER_CTR" "$APP_CTR" >/dev/null 2>&1 || true
+  docker volume rm -f "$SHARED_VOL" "$STATE_VOL" >/dev/null 2>&1 || true
   rm -rf "$TMPDIR"
 }
 trap cleanup EXIT
 
-mkdir -p "$TMPDIR/config" "$TMPDIR/shared" "$TMPDIR/state"
-chmod 0777 "$TMPDIR/shared" "$TMPDIR/state"
+require_cmd() {
+  command -v "$1" >/dev/null 2>&1 || { echo "missing command: $1" >&2; exit 1; }
+}
+require_cmd docker
+
+mkdir -p "$TMPDIR/config"
 
 cat > "$TMPDIR/config/base.json" <<'JSON'
 {"managed": 1, "nested": {"x": true}}
 JSON
-cat > "$TMPDIR/config/insister.yaml" <<YAML
+cat > "$TMPDIR/config/insister.yaml" <<'YAML'
 documents:
   - name: app
     base: /config/base.json
@@ -25,123 +37,109 @@ watch:
   reconcile_interval_seconds: 1
 YAML
 
-# Non-root / read-only-rootfs / no caps (basic container constraints)
-docker run -d --name insister-test \
+# Explicit shared-volume ownership (no 0777).
+docker volume create "$SHARED_VOL" >/dev/null
+docker volume create "$STATE_VOL" >/dev/null
+docker run --rm \
+  -v "$SHARED_VOL:/shared" \
+  -v "$STATE_VOL:/state" \
+  alpine:3.20 \
+  sh -c 'chown 1000:1000 /shared /state && ls -ld /shared /state'
+
+# Insister sidecar container (real container, hardened).
+docker run -d --name "$INSISTER_CTR" \
   --read-only \
   --cap-drop ALL \
   --security-opt no-new-privileges:true \
   --user 1000:1000 \
   -v "$TMPDIR/config:/config:ro" \
-  -v "$TMPDIR/shared:/shared" \
-  -v "$TMPDIR/state:/state" \
+  -v "$SHARED_VOL:/shared" \
+  -v "$STATE_VOL:/state" \
   "$IMAGE" \
-  reconcile --config /config/insister.yaml --readiness-file /state/ready >/tmp/insister-test.log 2>&1
+  reconcile --config /config/insister.yaml --readiness-file /state/ready >/dev/null
 
-# Wait for readiness / initialization of missing projection
-for i in $(seq 1 40); do
-  if docker exec insister-test insister health --readiness-file /state/ready >/dev/null
+# Application container (second real container, same UID/GID, performs reads/writes).
+docker run -d --name "$APP_CTR" \
+  --user 1000:1000 \
+  -v "$SHARED_VOL:/shared" \
+  "$APP_IMAGE" \
+  sh -c 'sleep 300' >/dev/null
 
-# Non-root execution
-uid=$(docker exec insister-test id -u)
-test "$uid" = "1000"
-echo "non-root-ok:$uid" 2>&1; then
+# Wait for readiness / initialization.
+for _ in $(seq 1 60); do
+  if docker exec "$INSISTER_CTR" insister health --readiness-file /state/ready >/dev/null 2>&1; then
     break
   fi
   sleep 0.25
 done
-docker exec insister-test insister health --readiness-file /state/ready >/dev/null
+docker exec "$INSISTER_CTR" insister health --readiness-file /state/ready >/dev/null
 
-python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-data=json.load(open(sys.argv[1]))
-assert data == {"managed": 1, "nested": {"x": True}}
-print("init-ok")
-PY
+# App reads initialized projection.
+docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); assert d=={'managed':1,'nested':{'x':True}}; print('init-ok')"
 
-# App-side changes: unmanaged preserved, managed corrected.
-python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-p=sys.argv[1]
-json.dump({"managed": 999, "nested": {"x": False, "user": "keep"}, "extra": 1}, open(p,'w'))
-print("app-write-ok")
-PY
+# App writes unmanaged + wrong managed values.
+docker exec "$APP_CTR" python -c "import json; json.dump({'managed':999,'nested':{'x':False,'user':'keep'},'extra':1}, open('/shared/app.json','w'))"
 
-for i in $(seq 1 40); do
-  if python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-d=json.load(open(sys.argv[1]))
-raise SystemExit(0 if d.get('managed')==1 and d.get('nested',{}).get('x') is True and d.get('nested',{}).get('user')=='keep' and d.get('extra')==1 else 1)
-PY
-  then
+# Wait for managed restoration while preserving unmanaged.
+for _ in $(seq 1 60); do
+  if docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); raise SystemExit(0 if d.get('managed')==1 and d.get('nested',{}).get('x') is True and d.get('nested',{}).get('user')=='keep' and d.get('extra')==1 else 1)" >/dev/null 2>&1; then
     break
   fi
   sleep 0.25
 done
+docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); assert d=={'managed':1,'nested':{'x':True,'user':'keep'},'extra':1}; print('reconcile-ok')"
 
-python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-d=json.load(open(sys.argv[1]))
-assert d == {"managed": 1, "nested": {"x": True, "user": "keep"}, "extra": 1}
-print("reconcile-ok")
-PY
-
-# Base change applied.
+# Base change is applied.
 cat > "$TMPDIR/config/base.json" <<'JSON'
 {"managed": 2, "nested": {"x": true}}
 JSON
-
-for i in $(seq 1 40); do
-  if python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-d=json.load(open(sys.argv[1]))
-raise SystemExit(0 if d.get('managed')==2 else 1)
-PY
-  then
+for _ in $(seq 1 80); do
+  if docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); raise SystemExit(0 if d.get('managed')==2 and d.get('extra')==1 else 1)" >/dev/null 2>&1; then
     break
   fi
   sleep 0.25
 done
-python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-d=json.load(open(sys.argv[1]))
-assert d["managed"] == 2
-assert d["extra"] == 1
-print("base-change-ok")
-PY
+docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); assert d['managed']==2 and d['extra']==1; print('base-change-ok')"
 
-# Invalid projection is not silently overwritten; recovery after transient invalid content.
-echo '{"broken":' > "$TMPDIR/shared/app.json"
-sleep 1
-python3 - <<'PY' "$TMPDIR/shared/app.json"
-import sys
-s=open(sys.argv[1]).read()
-assert '"broken"' in s
-print("invalid-preserved-ok")
-PY
-
-# Recover by writing valid projection with unmanaged data.
-cat > "$TMPDIR/shared/app.json" <<'JSON'
-{"managed": 999, "nested": {"x": false}, "recovered": true}
-JSON
-for i in $(seq 1 40); do
-  if python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-d=json.load(open(sys.argv[1]))
-raise SystemExit(0 if d.get('managed')==2 and d.get('recovered') is True else 1)
-PY
-  then
+# Invalid projection: must not be silently overwritten; readiness must go not-ready.
+docker exec "$APP_CTR" sh -c "printf '{\"broken\":' > /shared/app.json"
+for _ in $(seq 1 60); do
+  if ! docker exec "$INSISTER_CTR" insister health --readiness-file /state/ready >/dev/null 2>&1; then
     break
   fi
   sleep 0.25
 done
-python3 - <<'PY' "$TMPDIR/shared/app.json"
-import json,sys
-d=json.load(open(sys.argv[1]))
-assert d == {"managed": 2, "nested": {"x": True}, "recovered": True}
-print("recovery-ok")
-PY
+if docker exec "$INSISTER_CTR" insister health --readiness-file /state/ready >/dev/null 2>&1; then
+  echo "expected not ready after invalid projection" >&2
+  exit 1
+fi
+docker exec "$APP_CTR" python -c "s=open('/shared/app.json').read(); assert 'broken' in s; print('invalid-preserved-ok')"
 
-# Graceful shutdown
-docker stop -t 5 insister-test >/dev/null
-docker rm insister-test >/dev/null
+# Recovery: app writes valid projection; insister reconciles and readiness recovers.
+docker exec "$APP_CTR" python -c "import json; json.dump({'managed':999,'nested':{'x':False},'recovered':True}, open('/shared/app.json','w'))"
+for _ in $(seq 1 80); do
+  if docker exec "$INSISTER_CTR" insister health --readiness-file /state/ready >/dev/null 2>&1; then
+    if docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); raise SystemExit(0 if d.get('managed')==2 and d.get('recovered') is True else 1)" >/dev/null 2>&1; then
+      break
+    fi
+  fi
+  sleep 0.25
+done
+docker exec "$INSISTER_CTR" insister health --readiness-file /state/ready >/dev/null
+docker exec "$APP_CTR" python -c "import json; d=json.load(open('/shared/app.json')); assert d=={'managed':2,'nested':{'x':True},'recovered':True}; print('recovery-ok')"
+
+# Verify non-root execution.
+uid="$(docker exec "$INSISTER_CTR" id -u)"
+gid="$(docker exec "$INSISTER_CTR" id -g)"
+test "$uid" = "1000"
+test "$gid" = "1000"
+echo "non-root-ok:$uid:$gid"
+
+# Graceful shutdown removes readiness file.
+docker stop -t 5 "$INSISTER_CTR" >/dev/null
+docker run --rm -v "$STATE_VOL:/state" alpine:3.20 sh -c 'test ! -e /state/ready'
+echo "readiness-removed-ok"
+
+docker rm -f "$INSISTER_CTR" >/dev/null 2>&1 || true
+docker rm -f "$APP_CTR" >/dev/null 2>&1 || true
 echo "docker-integration-ok"
