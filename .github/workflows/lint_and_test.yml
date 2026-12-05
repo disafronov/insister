@@ -1,0 +1,65 @@
+---
+name: Lint and test
+
+"on":
+  pull_request:
+    branches:
+      - main
+      - rc
+
+jobs:
+  lint_and_test:
+    name: "Lint and test (Python ${{ matrix.python-version }})"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-suffix: ${{ matrix.python-version }}
+
+      - name: Install dependencies
+        run: uv sync --dev --python ${{ matrix.python-version }}
+        env:
+          UV_PYTHON: ${{ matrix.python-version }}
+
+      - name: Run all checks
+        run: make all
+        env:
+          UV_PYTHON: ${{ matrix.python-version }}
+
+      - name: Dependency audit
+        if: matrix.python-version == '3.12'
+        run: make audit
+        env:
+          UV_PYTHON: ${{ matrix.python-version }}
+
+  docker_integration:
+    name: "Docker integration"
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Build image
+        run: docker build -t insister:test .
+
+      - name: Smoke test image
+        run: docker run --rm insister:test --version
+
+      - name: Integration test (shared volume sidecar)
+        run: bash tests/integration/docker_sidecar_test.sh

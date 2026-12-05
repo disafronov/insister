@@ -124,24 +124,42 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     # We poll briefly in a watcher thread.
     readiness_thread: threading.Thread | None = None
     if readiness_file is not None:
+        _remove_readiness_file(readiness_file)
 
-        def _wait_ready() -> None:
-            # Poll controller readiness.
-            while not controller.ready and not controller._stop_event.is_set():
-                controller._stop_event.wait(timeout=0.1)
-            if controller.ready and not controller._stop_event.is_set():
-                _write_readiness_file(readiness_file)
-                LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
+        def _sync_readiness() -> None:
+            was_ready = False
+            while not controller._stop_event.is_set():
+                is_ready = controller.ready
+                if is_ready and not was_ready:
+                    if controller._stop_event.is_set():
+                        break
+                    try:
+                        _write_readiness_file(readiness_file)
+                        LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
+                        was_ready = True
+                    except OSError as exc:
+                        LOG.error(
+                            "readiness_file_write_failed",
+                            extra={"path": str(readiness_file), "error": str(exc)},
+                        )
+                        was_ready = False
+                elif not is_ready and was_ready:
+                    _remove_readiness_file(readiness_file)
+                    LOG.warning("readiness_file_removed", extra={"path": str(readiness_file)})
+                    was_ready = False
+                controller._stop_event.wait(timeout=0.2)
+            # Final cleanup is handled in finally block.
 
-        readiness_thread = threading.Thread(target=_wait_ready, daemon=True)
+        readiness_thread = threading.Thread(target=_sync_readiness, daemon=True)
         readiness_thread.start()
 
     try:
         return controller.run()
     finally:
+        controller.stop()
         _remove_readiness_file(readiness_file)
         if readiness_thread is not None:
-            readiness_thread.join(timeout=1)
+            readiness_thread.join(timeout=2)
 
 
 def main(argv: list[str] | None = None) -> int:

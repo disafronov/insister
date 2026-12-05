@@ -37,15 +37,8 @@ class DocumentState:
 
     config: DocumentConfig
     lock: threading.Lock = field(default_factory=threading.Lock)
-    last_written_projection: str | None = None
     last_error: str | None = None
-
-
-def _fingerprint_text(text: str) -> str:
-    # Small stable fingerprint for loop suppression; not for security.
-    import hashlib  # noqa: PLC0415
-
-    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+    last_success: bool = False
 
 
 def _read_text_if_exists(path: Path) -> str | None:
@@ -112,9 +105,18 @@ class Controller:
     def ready(self) -> bool:
         return self._ready.is_set()
 
+    def _refresh_ready(self) -> None:
+        if self._states and all(
+            s.last_success and s.last_error is None for s in self._states.values()
+        ):
+            self._ready.set()
+        else:
+            self._ready.clear()
+
     def stop(self) -> None:
         self._stop_event.set()
         self._wake_event.set()
+        self._ready.clear()
         with self._pending_lock:
             timers = list(self._pending.values())
             self._pending.clear()
@@ -212,16 +214,20 @@ class Controller:
 
     def reconcile_document(self, name: str, *, reason: str) -> None:
         state = self._states[name]
-        with state.lock:
-            self._reconcile_locked(state, reason=reason)
+        try:
+            with state.lock:
+                self._reconcile_locked(state, reason=reason)
+        finally:
+            self._refresh_ready()
 
-    def _reconcile_locked(self, state: DocumentState, *, reason: str) -> None:  # noqa: PLR0911, PLR0912, PLR0915
+    def _reconcile_locked(self, state: DocumentState, *, reason: str) -> None:  # noqa: PLR0912, PLR0915
         doc = state.config
         # Load base.
         try:
             base = _load_document_for_reconcile(doc.base, kind="base")
         except FileNotFoundError as exc:
             state.last_error = str(exc)
+            state.last_success = False
             logger.error(
                 "base_missing",
                 extra={"document": doc.name, "reason": reason, "path": str(doc.base)},
@@ -229,6 +235,7 @@ class Controller:
             raise ReconcileError(f"Base document is missing: {doc.base}") from exc
         except DocumentError as exc:
             state.last_error = str(exc)
+            state.last_success = False
             logger.error(
                 "base_invalid",
                 extra={
@@ -239,21 +246,13 @@ class Controller:
                 },
             )
             # Do not overwrite a valid Projection using invalid Base.
-            return
+            raise ReconcileError(f"Base document is invalid: {doc.base}: {exc}") from exc
 
         # Load projection.
         projection_missing = False
         projection_text_before: str | None = None
         try:
             projection_text_before = _read_text_if_exists(doc.projection)
-            # Suppress self-triggered watch loops for our own atomic writes.
-            if (
-                reason == "watch"
-                and projection_text_before is not None
-                and state.last_written_projection == _fingerprint_text(projection_text_before)
-            ):
-                logger.debug("projection_self_write_ignored", extra={"document": doc.name})
-                return
             if projection_text_before is None:
                 projection_missing = True
                 projection = copy_json_compatible(base)
@@ -261,6 +260,7 @@ class Controller:
                 projection = parse_projection_text(projection_text_before, doc.projection)
         except DocumentError as exc:
             state.last_error = str(exc)
+            state.last_success = False
             logger.warning(
                 "projection_invalid",
                 extra={
@@ -272,13 +272,16 @@ class Controller:
             )
             # Do not silently discard unmanaged configuration.
             # Allow transient incomplete writes to settle.
-            return
+            raise ReconcileError(
+                f"Projection document is invalid: {doc.projection}: {exc}"
+            ) from exc
 
         # Reconcile.
         try:
             reconciled = reconcile(base, projection, doc.policy)
         except Exception as exc:
             state.last_error = str(exc)
+            state.last_success = False
             logger.error(
                 "reconcile_failed",
                 extra={"document": doc.name, "reason": reason, "error": str(exc)},
@@ -291,6 +294,7 @@ class Controller:
             pass
         elif semantically_equal(projection, reconciled):
             state.last_error = None
+            state.last_success = True
             logger.debug("projection_unchanged", extra={"document": doc.name, "reason": reason})
             return
 
@@ -300,43 +304,66 @@ class Controller:
         # If text is byte-identical, do not write.
         if projection_text_before == new_text:
             state.last_error = None
+            state.last_success = True
             logger.debug(
                 "projection_text_unchanged", extra={"document": doc.name, "reason": reason}
             )
             return
 
-        # Optimistic concurrency: re-read before replace; if changed since read, retry once.
-        current_text = _read_text_if_exists(doc.projection)
-        if current_text != projection_text_before:
-            logger.info(
-                "projection_changed_during_reconcile",
-                extra={"document": doc.name, "reason": reason},
-            )
-            # Retry once with fresh state.
-            if current_text is None:
-                projection2 = copy_json_compatible(base)
-                projection_missing = True
-            else:
-                try:
-                    projection2 = parse_projection_text(current_text, doc.projection)
-                except DocumentError as exc:
-                    state.last_error = str(exc)
-                    logger.warning(
-                        "projection_invalid_retry",
-                        extra={"document": doc.name, "reason": reason, "error": str(exc)},
+        # Optimistic concurrency: bounded retries; recheck before publish.
+        for attempt in range(2):
+            current_text = _read_text_if_exists(doc.projection)
+            if current_text != projection_text_before:
+                logger.info(
+                    "projection_changed_during_reconcile",
+                    extra={"document": doc.name, "reason": reason, "attempt": attempt + 1},
+                )
+                projection_missing = current_text is None
+                if projection_missing:
+                    projection = copy_json_compatible(base)
+                else:
+                    try:
+                        assert current_text is not None
+                        projection = parse_projection_text(current_text, doc.projection)
+                    except DocumentError as exc:
+                        state.last_error = str(exc)
+                        state.last_success = False
+                        logger.warning(
+                            "projection_invalid_retry",
+                            extra={"document": doc.name, "reason": reason, "error": str(exc)},
+                        )
+                        raise ReconcileError(
+                            f"Projection document is invalid during retry: {doc.projection}: {exc}"
+                        ) from exc
+                reconciled = reconcile(base, projection, doc.policy)
+                new_text = dumps_document(reconciled, fmt=fmt)
+                if not projection_missing and semantically_equal(projection, reconciled):
+                    state.last_error = None
+                    state.last_success = True
+                    logger.debug(
+                        "projection_unchanged_after_retry",
+                        extra={"document": doc.name, "reason": reason},
                     )
                     return
-            reconciled = reconcile(base, projection2, doc.policy)
-            new_text = dumps_document(reconciled, fmt=fmt)
-            if not projection_missing and semantically_equal(projection2, reconciled):
-                state.last_error = None
-                return
-            projection_text_before = current_text
+                projection_text_before = current_text
+                # Recheck immediately before publishing retried result.
+                latest_text = _read_text_if_exists(doc.projection)
+                if latest_text != projection_text_before:
+                    if attempt == 0:
+                        continue
+                    state.last_error = "Projection changed concurrently; will retry later"
+                    state.last_success = False
+                    logger.warning(
+                        "projection_retry_abandoned",
+                        extra={"document": doc.name, "reason": reason},
+                    )
+                    return
+            break
 
         changed_paths = _collect_diff_paths(base, projection, reconciled)
         atomic_write_text(doc.projection, new_text)
-        state.last_written_projection = _fingerprint_text(new_text)
         state.last_error = None
+        state.last_success = True
         logger.info(
             "projection_reconciled",
             extra={
@@ -360,6 +387,7 @@ class Controller:
                     "document_reconcile_error",
                     extra={"document": doc.name, "reason": reason, "error": str(exc)},
                 )
+        self._refresh_ready()
         return results
 
     def run(self) -> int:
@@ -367,6 +395,7 @@ class Controller:
         logger.info(
             "controller_starting", extra={"documents": [d.name for d in self.config.documents]}
         )
+        self._ready.clear()
         self._start_watch()
         try:
             results = self.reconcile_all(reason="startup")
@@ -378,7 +407,6 @@ class Controller:
                 )
             else:
                 logger.info("initial_reconciliation_completed")
-                self._ready.set()
 
             interval = self.config.watch.reconcile_interval_seconds
             while not self._stop_event.is_set():

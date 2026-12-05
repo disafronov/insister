@@ -37,7 +37,9 @@ def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> N
         existing_uid = st.st_uid
         existing_gid = st.st_gid
     except FileNotFoundError:
-        pass
+        # New projection files default to owner/group-readable (not world-writable).
+        # Shared-volume deployments should still prefer same UID/GID or fsGroup.
+        existing_mode = 0o0644
 
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(directory))
     tmp_path = Path(tmp_name)

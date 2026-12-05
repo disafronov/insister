@@ -1,6 +1,15 @@
-# Minimal Kubernetes example: Insister sidecar + application sharing a writable volume.
+# Minimal Kubernetes example: Insister as a native sidecar (Kubernetes 1.29+).
 # Base and Insister config are provided as a read-only ConfigMap mount.
 # The application reads/writes /shared/app.json.
+#
+# Notes:
+# - Uses native sidecar containers (initContainers with restartPolicy: Always)
+#   so Insister starts before regular app containers.
+# - Shared volume permissions: run both containers as the same UID/GID and use
+#   fsGroup for volume group ownership.
+# - Kubernetes ConfigMap/Secret volume updates are handled as directory updates
+#   (symlink swaps). Insister watches parent directories and also reconciles
+#   periodically, so updates are applied without restart (eventual).
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -37,8 +46,12 @@ spec:
       labels:
         app: app-with-insister
     spec:
+      automountServiceAccountToken: false
       securityContext:
-        fsGroup: 10001
+        runAsNonRoot: true
+        runAsUser: 1000
+        runAsGroup: 1000
+        fsGroup: 1000
       volumes:
         - name: config
           configMap:
@@ -48,10 +61,11 @@ spec:
         - name: insister-state
           emptyDir: {}
 
-      containers:
+      initContainers:
         - name: insister
           image: ghcr.io/disafronov/insister:latest
           imagePullPolicy: IfNotPresent
+          restartPolicy: Always
           args:
             - reconcile
             - --config
@@ -60,8 +74,8 @@ spec:
             - /state/ready
           securityContext:
             runAsNonRoot: true
-            runAsUser: 10001
-            runAsGroup: 10001
+            runAsUser: 1000
+            runAsGroup: 1000
             readOnlyRootFilesystem: true
             allowPrivilegeEscalation: false
             capabilities:
@@ -74,6 +88,12 @@ spec:
               mountPath: /shared
             - name: insister-state
               mountPath: /state
+          startupProbe:
+            exec:
+              command: ["insister", "health", "--readiness-file", "/state/ready"]
+            periodSeconds: 2
+            timeoutSeconds: 2
+            failureThreshold: 30
           readinessProbe:
             exec:
               command: ["insister", "health", "--readiness-file", "/state/ready"]
@@ -81,8 +101,17 @@ spec:
             timeoutSeconds: 2
             failureThreshold: 3
 
+      containers:
         - name: app
-          image: example/app:latest
+          image: python:3.12-alpine
+          command:
+            - python
+            - -c
+            - |
+              import json, pathlib, time
+              p = pathlib.Path('/shared/app.json')
+              print('projection:', json.loads(p.read_text()))
+              time.sleep(3600)
           volumeMounts:
             - name: shared
               mountPath: /shared

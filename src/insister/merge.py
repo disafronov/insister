@@ -136,6 +136,36 @@ def _strategy_for_path(
     return strategy
 
 
+def _lookup_base_path(base: JsonValue, path: tuple[str, ...]) -> tuple[bool, JsonValue]:
+    """Return (found, value) for a JSON Pointer token path in base."""
+    current = base
+    for token in path:
+        if isinstance(current, dict):
+            if token not in current:
+                return False, None
+            current = current[token]
+        elif isinstance(current, list):
+            # Array descendants by index are not supported as merge-policy targets.
+            return False, None
+        else:
+            return False, None
+    return True, current
+
+
+def _validate_overrides_against_base(
+    overrides: dict[tuple[str, ...], StrategyName], base: JsonValue
+) -> None:
+    """Validate overrides against Base regardless of Projection contents."""
+    for path in overrides:
+        found, value = _lookup_base_path(base, path)
+        if not found:
+            # Override targets a path absent from Base; it has no effect but keep
+            # validation deterministic and reject scalar-union by static rule only when known.
+            # Unknown targets are validated structurally by path syntax; runtime no-op.
+            continue
+        _strategy_for_path(overrides, path, value)
+
+
 def _make_merger(overrides: dict[tuple[str, ...], StrategyName]) -> Merger:
     """Create a deepmerge Merger with path-aware strategies."""
 
@@ -263,6 +293,7 @@ def reconcile(
 
     _validate_document(base, name="Base")
     _validate_document(projection, name="Projection")
+    _validate_overrides_against_base(overrides, base)
 
     # Work on copies so deepmerge or our strategies never mutate caller-owned inputs.
     base_copy = copy.deepcopy(base)

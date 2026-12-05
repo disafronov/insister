@@ -181,6 +181,12 @@ Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~
 
 Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected.
 
+Runtime notes:
+
+- Policy/configuration is immutable after startup. To change `policy`, document paths, or watch settings, restart the Insister process/container.
+- Base and Projection are re-read from disk on every reconciliation pass.
+- For Kubernetes ConfigMap/Secret mounts, updates may appear as directory/symlink swaps. Insister watches configured parent directories and also runs periodic reconciliation, so updates are applied without restart (eventual, bounded by `watch` settings).
+
 ## CLI
 
 ```bash
@@ -202,8 +208,10 @@ insister health --readiness-file /state/ready
 Exit codes:
 
 - `0` — success / ready
-- `1` — reconciliation/health failure
+- `1` — reconciliation/health failure (including invalid Base/Projection or reconciliation errors in one-shot mode)
 - `2` — invalid configuration or CLI usage error
+
+Readiness (`--readiness-file` / `insister health`) means the last full reconciliation pass across all configured documents completed without errors. If any document fails, readiness becomes not ready until a subsequent full pass succeeds. In continuous mode Insister keeps running and retries via watch/periodic reconciliation.
 
 Signals `SIGTERM` and `SIGINT` are handled gracefully in continuous mode.
 
@@ -239,13 +247,18 @@ docker run --rm \
 
 See [`examples/kubernetes/sidecar.yaml`](examples/kubernetes/sidecar.yaml). It demonstrates:
 
-- Insister as a sidecar container in the same Pod
+- Insister as a **native sidecar** (`initContainers` with `restartPolicy: Always`, Kubernetes 1.29+)
 - read-only ConfigMap mount for Base/Insister config (`/config`)
 - shared writable `emptyDir` for Projection (`/shared`)
-- readiness probe via `insister health --readiness-file ...`
-- non-root container, read-only root filesystem, dropped capabilities
+- startup/readiness probe via `insister health --readiness-file ...`
+- non-root containers, read-only root filesystem (Insister), dropped capabilities
+- shared-volume permissions via same UID/GID + `fsGroup`
+- `automountServiceAccountToken: false` (Insister does not need Kubernetes API access)
 
-Kubernetes ConfigMap/Secret volume updates are handled as directory updates (symlink swaps); periodic reconciliation also covers missed events.
+Notes:
+
+- The native sidecar form ensures Insister starts before regular app containers. If you target an older Kubernetes version, use an equivalent startup-ordering mechanism supported by your cluster and keep the readiness check.
+- Kubernetes ConfigMap/Secret volume updates are handled as directory updates (symlink swaps); periodic reconciliation also covers missed events.
 
 ### Docker Compose example
 
@@ -306,7 +319,19 @@ The OpenClaw image/paths above are illustrative; adjust them to your deployment.
 
 ### Shared volume permissions
 
-When Insister and the application run as different users, ensure the shared writable volume is readable/writable by both. Prefer a shared group/GID or a volume initialized with compatible ownership. Do not use unnecessarily permissive modes.
+Insister and the application must both be able to read and write the Projection file and its parent directory (atomic replace creates a temp file and renames it in the same directory).
+
+Recommended:
+
+- Run Insister and the application as the same UID/GID when possible.
+- In Kubernetes, set `podSecurityContext.runAsUser/runAsGroup/fsGroup` consistently.
+- In Docker Compose, use a shared `user:` and/or a small init-permissions step that `chown`s the shared volume to that UID/GID.
+- Keep the volume/group writable for that UID/GID; avoid world-writable modes (`0777`).
+
+Notes:
+
+- Insister creates a missing Projection file with mode `0644` by default (then enforces managed content). Existing file permissions are preserved on overwrite.
+- The published image runs as non-root UID/GID `10001:10001` by default; examples may use an explicit UID/GID to match the application image.
 
 ## Error and recovery behavior
 
