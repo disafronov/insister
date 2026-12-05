@@ -1,0 +1,50 @@
+# Example: Insister as a sidecar reconciling an application config.
+#
+# Layout:
+# - /config is read-only and contains Base + Insister controller config.
+# - /shared is a writable volume shared by Insister and the application.
+# - The application reads/writes /shared/openclaw.json.
+# - Insister enforces selected values from /config/openclaw.base.yaml.
+
+services:
+  insister:
+    image: ghcr.io/disafronov/insister:latest
+    command:
+      - reconcile
+      - --config
+      - /config/insister.yaml
+      - --readiness-file
+      - /state/ready
+    read_only: true
+    user: "10001:10001"
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    volumes:
+      - ./config:/config:ro
+      - app-data:/shared
+      - insister-state:/state
+    healthcheck:
+      test: ["CMD", "insister", "health", "--readiness-file", "/state/ready"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+  app:
+    image: example/app:latest
+    depends_on:
+      insister:
+        condition: service_healthy
+    volumes:
+      - app-data:/shared
+    command:
+      - /bin/sh
+      - -lc
+      - |
+        echo "Application sees config:" && cat /shared/openclaw.json && sleep 3600
+
+volumes:
+  app-data:
+  insister-state:

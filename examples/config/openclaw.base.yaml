@@ -1,0 +1,15 @@
+# Base (declaratively managed) configuration.
+# Insister enforces these values in the projection but never modifies this file.
+
+mcp:
+  servers:
+    - name: internal-tools
+      url: http://tools.internal:8080
+
+agents:
+  entries:
+    socrates:
+      tools:
+        allow:
+          - read
+          - search

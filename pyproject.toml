@@ -1,0 +1,95 @@
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14"]
+build-backend = "uv_build"
+
+[project]
+name = "insister"
+version = "0.1.0"
+description = "Lightweight declarative configuration reconciler for mutable structured configuration files."
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+authors = [
+  { name = "Dmitrii Safronov" },
+]
+keywords = ["configuration", "reconciler", "sidecar", "json", "yaml", "json5"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: System Administrators",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Topic :: System :: Systems Administration",
+  "Typing :: Typed",
+]
+dependencies = [
+  "deepmerge>=4.0.1,<5",
+  "json5>=0.12.0",
+  "PyYAML>=6.0.2",
+  "watchdog>=6.0.0",
+]
+
+[dependency-groups]
+dev = [
+  "mypy>=1.15.0",
+  "pip-audit>=2.9.0",
+  "pytest>=8.3.0",
+  "pytest-cov>=6.0.0",
+  "ruff>=0.11.0",
+  "types-PyYAML>=6.0.12.20241230",
+]
+
+[project.scripts]
+insister = "insister.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/disafronov/insister"
+Repository = "https://github.com/disafronov/insister"
+Issues = "https://github.com/disafronov/insister/issues"
+
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
+markers = [
+  "integration: integration tests that may touch the filesystem or Docker",
+  "docker: tests that require a working Docker daemon",
+]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 100
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "C4", "PT", "RUF", "PIE", "PL", "PERF"]
+ignore = ["PLR0913", "PLR2004"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["insister"]
+
+[tool.mypy]
+python_version = "3.12"
+strict = true
+warn_unreachable = true
+warn_unused_configs = true
+files = ["src/insister", "tests"]
+
+[[tool.mypy.overrides]]
+module = ["json5"]
+ignore_missing_imports = true
+
+[tool.coverage.run]
+source = ["insister"]
+branch = true
+
+[tool.coverage.report]
+show_missing = true
+skip_covered = false

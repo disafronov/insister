@@ -1,0 +1,12 @@
+documents:
+  - name: openclaw
+    base: /config/openclaw.base.yaml
+    projection: /shared/openclaw.json
+    policy:
+      overrides:
+        /mcp/servers: replace
+        /agents/entries/socrates/tools/allow: replace
+
+watch:
+  debounce_ms: 100
+  reconcile_interval_seconds: 5

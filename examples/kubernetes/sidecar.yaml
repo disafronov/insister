@@ -1,0 +1,88 @@
+# Minimal Kubernetes example: Insister sidecar + application sharing a writable volume.
+# Base and Insister config are provided as a read-only ConfigMap mount.
+# The application reads/writes /shared/app.json.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: insister-config
+data:
+  insister.yaml: |
+    documents:
+      - name: app
+        base: /config/base.yaml
+        projection: /shared/app.json
+        policy:
+          overrides:
+            /mcp/servers: replace
+    watch:
+      debounce_ms: 100
+      reconcile_interval_seconds: 5
+  base.yaml: |
+    mcp:
+      servers:
+        - name: internal-tools
+          url: http://tools.internal:8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: app-with-insister
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: app-with-insister
+  template:
+    metadata:
+      labels:
+        app: app-with-insister
+    spec:
+      securityContext:
+        fsGroup: 10001
+      volumes:
+        - name: config
+          configMap:
+            name: insister-config
+        - name: shared
+          emptyDir: {}
+        - name: insister-state
+          emptyDir: {}
+
+      containers:
+        - name: insister
+          image: ghcr.io/disafronov/insister:latest
+          imagePullPolicy: IfNotPresent
+          args:
+            - reconcile
+            - --config
+            - /config/insister.yaml
+            - --readiness-file
+            - /state/ready
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: shared
+              mountPath: /shared
+            - name: insister-state
+              mountPath: /state
+          readinessProbe:
+            exec:
+              command: ["insister", "health", "--readiness-file", "/state/ready"]
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+
+        - name: app
+          image: example/app:latest
+          volumeMounts:
+            - name: shared
+              mountPath: /shared
