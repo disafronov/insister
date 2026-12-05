@@ -39,6 +39,16 @@ def _json_object_pairs_hook(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return obj
 
 
+def _safe_json_error(exc: Exception) -> str:
+    if isinstance(exc, json.JSONDecodeError):
+        return f"{exc.msg} (line {exc.lineno}, column {exc.colno})"
+    name = type(exc).__name__
+    msg = str(exc).splitlines()[0] if str(exc) else name
+    if len(msg) > 200:
+        msg = msg[:200] + "..."
+    return f"{name}: {msg}"
+
+
 def _load_json(text: str, *, json5_mode: bool) -> JsonValue:
     try:
         if json5_mode:
@@ -49,7 +59,7 @@ def _load_json(text: str, *, json5_mode: bool) -> JsonValue:
         raise
     except Exception as exc:
         kind = "JSON5" if json5_mode else "JSON"
-        raise DocumentError(f"Invalid {kind} document: {exc}") from exc
+        raise DocumentError(f"Invalid {kind} document: {_safe_json_error(exc)}") from exc
 
 
 class _DuplicateKeySafeLoader(yaml.SafeLoader):
@@ -79,6 +89,20 @@ _DuplicateKeySafeLoader.add_constructor(
 )
 
 
+def _safe_yaml_error(exc: Exception) -> str:
+    if isinstance(exc, yaml.MarkedYAMLError):
+        problem = exc.problem or type(exc).__name__
+        mark = exc.problem_mark or exc.context_mark
+        if mark is not None:
+            return f"{problem} (line {mark.line + 1}, column {mark.column + 1})"
+        return str(problem)
+    name = type(exc).__name__
+    msg = str(exc).splitlines()[0] if str(exc) else name
+    if len(msg) > 200:
+        msg = msg[:200] + "..."
+    return f"{name}: {msg}"
+
+
 def _load_yaml(text: str) -> JsonValue:
     try:
         loader = _DuplicateKeySafeLoader(text)
@@ -92,9 +116,9 @@ def _load_yaml(text: str) -> JsonValue:
     except DocumentError:
         raise
     except yaml.YAMLError as exc:
-        raise DocumentError(f"Invalid YAML document: {exc}") from exc
+        raise DocumentError(f"Invalid YAML document: {_safe_yaml_error(exc)}") from exc
     except Exception as exc:
-        raise DocumentError(f"Invalid YAML document: {exc}") from exc
+        raise DocumentError(f"Invalid YAML document: {_safe_yaml_error(exc)}") from exc
     return data
 
 
