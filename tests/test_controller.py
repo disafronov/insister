@@ -227,28 +227,72 @@ documents:
 """,
     )
 
-    real_read = Path.read_text
-    reads = {"n": 0}
+    injected = {"done": False}
 
-    def flaky_read(self: Path, *args: object, **kwargs: object) -> str:
-        if self == projection:
-            reads["n"] += 1
-            if reads["n"] == 1:
-                return real_read(self, *args, **kwargs)  # type: ignore[arg-type]
-            # Simulate an external writer that updated Projection after the
-            # initial observation and remains stable afterwards.
-            return '{"managed": 999, "arr": [2], "user": "added"}'
-        return real_read(self, *args, **kwargs)  # type: ignore[arg-type]
+    def prepare_and_inject(
+        path: Path, content: str, *, encoding: str = "utf-8"
+    ) -> PreparedAtomicText:
+        prepared = _real_prepare_atomic_text(path, content, encoding=encoding)
+        if not injected["done"]:
+            injected["done"] = True
+            # Real external writer update after prepare and before pre-commit check.
+            projection.write_text(
+                '{"managed": 999, "arr": [2], "user": "added"}\n',
+                encoding="utf-8",
+            )
+        return prepared
 
-    monkeypatch.setattr(Path, "read_text", flaky_read)
+    monkeypatch.setattr("insister.controller.prepare_atomic_text", prepare_and_inject)
 
     controller = Controller(load_config(cfg_path))
     code = controller.run_once()
 
     assert code == 0
-    # Read via bytes to avoid the Path.read_text monkeypatch used by this test.
-    assert json.loads(projection.read_bytes()) == {
-        "managed": 1,
-        "arr": [2, 1],
-        "user": "added",
-    }
+    assert _load_json(projection) == {"managed": 1, "arr": [2, 1], "user": "added"}
+
+
+def test_residual_race_between_final_check_and_replace_can_lose_update(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Known limitation: a write in the final-check->replace window can be overwritten.
+
+    This deterministic test documents the residual race. It is not a fix: without
+    cooperative writers there is no portable compare-and-swap rename primitive.
+    """
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg_path = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 1}')
+    _write(projection, '{"managed": 999}')
+    _write(
+        cfg_path,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+""",
+    )
+
+    real_commit = PreparedAtomicText.commit
+    injected = {"done": False}
+
+    def commit_with_race(self: PreparedAtomicText) -> None:
+        if not injected["done"] and self.path == projection:
+            injected["done"] = True
+            # External writer lands in the remaining final-check->replace window.
+            projection.write_text('{"managed": 999, "external": "lost"}\n', encoding="utf-8")
+        real_commit(self)
+
+    monkeypatch.setattr(PreparedAtomicText, "commit", commit_with_race)
+
+    controller = Controller(load_config(cfg_path))
+    code = controller.run_once()
+
+    assert code == 0
+    # Residual limitation: the external unmanaged field is overwritten.
+    assert _load_json(projection) == {"managed": 1}
+
+    # A later reconciliation cannot restore unmanaged data that was already lost.
+    controller.reconcile_document("app", reason="manual")
+    assert _load_json(projection) == {"managed": 1}

@@ -14,6 +14,8 @@ from insister.cli import main as cli_main
 from insister.config import load_config
 from insister.controller import Controller
 from insister.document import DocumentError, load_document
+from insister.fs import PreparedAtomicText
+from insister.fs import prepare_atomic_text as _real_prepare_atomic_text
 
 
 def _write(path: Path, text: str) -> None:
@@ -37,17 +39,21 @@ def test_exhausted_concurrency_retries_fail_oneshot(
     _write(projection, '{"a": 999}')
     _write(cfg, f"documents:\n  - name: app\n    base: {base}\n    projection: {projection}\n")
 
-    real_read = Path.read_text
-    reads = {"count": 0}
+    writes = {"n": 0}
 
-    def flaky_read(self: Path, *args: object, **kwargs: object) -> str:
-        if self == projection:
-            reads["count"] += 1
-            # Keep changing projection content so reconcile sees concurrent changes.
-            return f'{{"a": {900 + reads["count"]}, "u": true}}'
-        return real_read(self, *args, **kwargs)  # type: ignore[arg-type]
+    def prepare_and_change(
+        path: Path, content: str, *, encoding: str = "utf-8"
+    ) -> PreparedAtomicText:
+        prepared = _real_prepare_atomic_text(path, content, encoding=encoding)
+        writes["n"] += 1
+        # Real external writer keeps changing projection before each pre-commit check.
+        projection.write_text(
+            f'{{"a": {900 + writes["n"]}, "u": true}}\n',
+            encoding="utf-8",
+        )
+        return prepared
 
-    monkeypatch.setattr(Path, "read_text", flaky_read)
+    monkeypatch.setattr("insister.controller.prepare_atomic_text", prepare_and_change)
 
     controller = Controller(load_config(cfg))
     code = controller.run_once()
@@ -56,6 +62,10 @@ def test_exhausted_concurrency_retries_fail_oneshot(
     state = controller._states["app"]
     assert state.last_success is False
     assert state.last_error is not None
+    # Last external write is preserved (no stale publish).
+    assert json.loads(projection.read_text(encoding="utf-8")) == {"a": 902, "u": True}
+    # Prepared temp files are cleaned up after discarded attempts.
+    assert list(projection.parent.glob(f".{projection.name}.*.tmp")) == []
 
 
 def test_filesystem_failure_after_success_marks_not_ready_and_recovers(
