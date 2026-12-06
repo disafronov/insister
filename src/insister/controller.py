@@ -21,7 +21,7 @@ from insister.document import (
     parse_document_text,
     semantically_equal,
 )
-from insister.fs import atomic_write_text
+from insister.fs import prepare_atomic_text
 from insister.merge import _json_equal as json_equal
 from insister.merge import reconcile
 
@@ -329,63 +329,82 @@ class Controller:
             )
             return
 
-        # Optimistic concurrency: bounded retries; recheck before publish.
-        for attempt in range(2):
-            current_text = _read_text_if_exists(doc.projection)
-            if current_text != projection_text_before:
-                logger.info(
-                    "projection_changed_during_reconcile",
-                    extra={"document": doc.name, "reason": reason, "attempt": attempt + 1},
-                )
-                projection_missing = current_text is None
-                if projection_missing:
-                    projection = copy_json_compatible(base)
-                else:
-                    try:
-                        assert current_text is not None
-                        projection = parse_projection_text(current_text, doc.projection)
-                    except DocumentError as exc:
+        # Optimistic concurrency: prepare the temp file, then perform the final
+        # check immediately before atomic replacement. This minimizes the race
+        # window to the OS rename itself; without cooperation from external
+        # writers there is no portable atomic compare-and-swap rename primitive.
+        max_attempts = 2
+        for attempt in range(max_attempts):
+            prepared = prepare_atomic_text(doc.projection, new_text)
+            try:
+                current_text = _read_text_if_exists(doc.projection)
+                if current_text != projection_text_before:
+                    prepared.discard()
+                    logger.info(
+                        "projection_changed_during_reconcile",
+                        extra={"document": doc.name, "reason": reason, "attempt": attempt + 1},
+                    )
+                    if attempt + 1 >= max_attempts:
                         logger.warning(
-                            "projection_invalid_retry",
-                            extra={"document": doc.name, "reason": reason, "error": str(exc)},
+                            "projection_retry_abandoned",
+                            extra={"document": doc.name, "reason": reason},
                         )
                         raise ReconcileError(
-                            f"Projection document is invalid during retry: {doc.projection}: {exc}"
-                        ) from exc
-                reconciled = reconcile(base, projection, doc.policy)
-                new_text = dumps_document(reconciled, fmt=fmt)
-                if not projection_missing and semantically_equal(projection, reconciled):
-                    logger.debug(
-                        "projection_unchanged_after_retry",
-                        extra={"document": doc.name, "reason": reason},
-                    )
-                    return
-                projection_text_before = current_text
-                # Recheck immediately before publishing retried result.
-                latest_text = _read_text_if_exists(doc.projection)
-                if latest_text != projection_text_before:
-                    if attempt == 0:
-                        continue
-                    logger.warning(
-                        "projection_retry_abandoned",
-                        extra={"document": doc.name, "reason": reason},
-                    )
-                    raise ReconcileError(
-                        f"Projection changed concurrently during reconciliation: {doc.projection}"
-                    )
-            break
+                            "Projection changed concurrently during reconciliation: "
+                            f"{doc.projection}"
+                        )
+                    projection_missing = current_text is None
+                    if projection_missing:
+                        projection = copy_json_compatible(base)
+                    else:
+                        try:
+                            assert current_text is not None
+                            projection = parse_projection_text(current_text, doc.projection)
+                        except DocumentError as exc:
+                            logger.warning(
+                                "projection_invalid_retry",
+                                extra={
+                                    "document": doc.name,
+                                    "reason": reason,
+                                    "error": str(exc),
+                                },
+                            )
+                            raise ReconcileError(
+                                "Projection document is invalid during retry: "
+                                f"{doc.projection}: {exc}"
+                            ) from exc
+                    reconciled = reconcile(base, projection, doc.policy)
+                    new_text = dumps_document(reconciled, fmt=fmt)
+                    if not projection_missing and semantically_equal(projection, reconciled):
+                        logger.debug(
+                            "projection_unchanged_after_retry",
+                            extra={"document": doc.name, "reason": reason},
+                        )
+                        return
+                    projection_text_before = current_text
+                    continue
 
-        changed_paths = _collect_diff_paths(base, projection, reconciled)
-        atomic_write_text(doc.projection, new_text)
-        logger.info(
-            "projection_reconciled",
-            extra={
-                "document": doc.name,
-                "reason": reason,
-                "path": str(doc.projection),
-                "changed_paths": changed_paths,
-                "initialized": projection_missing,
-            },
+                prepared.commit()
+                changed_paths = _collect_diff_paths(base, projection, reconciled)
+            except Exception:
+                prepared.discard()
+                raise
+
+            logger.info(
+                "projection_reconciled",
+                extra={
+                    "document": doc.name,
+                    "reason": reason,
+                    "path": str(doc.projection),
+                    "changed_paths": changed_paths,
+                    "initialized": projection_missing,
+                },
+            )
+            return
+
+        # Defensive: the loop always returns or raises.
+        raise ReconcileError(  # pragma: no cover
+            f"Projection changed concurrently during reconciliation: {doc.projection}"
         )
 
     def reconcile_all(self, *, reason: str) -> dict[str, Exception | None]:

@@ -348,7 +348,8 @@ Insister provides eventual consistency, not strict write prevention.
 
 - An application may temporarily write and apply a value that Insister later corrects.
 - Insister cannot reverse external side effects caused by temporarily applied configuration.
-- Between reading Projection and publishing a reconciled result, the file may change. Insister detects changes and retries reconciliation, but this optimistic check does not eliminate all races.
+- Projection writes are published with atomic replacement (`temp file + fsync + rename`) in the same directory. Before publication, Insister prepares the replacement temp file, then re-reads the Projection and retries reconciliation within the current pass (bounded) if it changed. This minimizes the lost-update window, but it does not eliminate it completely: without cooperation from external writers there is no portable filesystem primitive for atomic compare-and-swap replacement of an existing path. For example, Linux `renameat2` `RENAME_NOREPLACE` cannot replace an existing file, and `RENAME_EXCHANGE` swaps paths rather than conditionally publishing new content.
+- If a concurrent write happens in the remaining window between the final pre-commit check and `os.replace()`, that write can still be overwritten. The next watch/periodic reconciliation pass will reconcile again.
 - Atomic replacement changes file inode/metadata semantics; mount shared directories (not single files) in containers.
 - Comments/formatting are not preserved.
 
