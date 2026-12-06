@@ -7,8 +7,12 @@ import threading
 import time
 from pathlib import Path
 
+import pytest
+
 from insister.config import load_config
 from insister.controller import Controller
+from insister.fs import PreparedAtomicText
+from insister.fs import prepare_atomic_text as _real_prepare_atomic_text
 
 
 def _write(path: Path, text: str) -> None:
@@ -158,3 +162,93 @@ watch:
     thread.join(timeout=5)
 
     assert corrected, f"Projection was not corrected in time: {_load_json(projection)}"
+
+
+def test_concurrent_projection_write_during_prepare_is_not_lost(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An external writer updating Projection during temp-file preparation must not be overwritten.
+
+    Regression for https://github.com/disafronov/insister/issues/4
+    """
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg_path = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 1}')
+    _write(projection, '{"managed": 999}')
+    _write(
+        cfg_path,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+""",
+    )
+
+    injected = {"done": False}
+
+    def prepare_and_inject(
+        path: Path, content: str, *, encoding: str = "utf-8"
+    ) -> PreparedAtomicText:
+        prepared = _real_prepare_atomic_text(path, content, encoding=encoding)
+        if not injected["done"]:
+            injected["done"] = True
+            # Simulate an external writer updating Projection after temp-file
+            # preparation but before the controller's final pre-commit check.
+            projection.write_text('{"managed": 999, "external": "keep"}\n', encoding="utf-8")
+        return prepared
+
+    monkeypatch.setattr("insister.controller.prepare_atomic_text", prepare_and_inject)
+
+    controller = Controller(load_config(cfg_path))
+    code = controller.run_once()
+
+    assert code == 0
+    assert _load_json(projection) == {"managed": 1, "external": "keep"}
+
+
+def test_concurrent_projection_write_retries_and_preserves_unmanaged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Concurrent projection changes trigger a bounded retry and preserve unmanaged data."""
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg_path = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 1, "arr": [1]}')
+    _write(projection, '{"managed": 999, "arr": [2]}')
+    _write(
+        cfg_path,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+""",
+    )
+
+    real_read = Path.read_text
+    reads = {"n": 0}
+
+    def flaky_read(self: Path, *args: object, **kwargs: object) -> str:
+        if self == projection:
+            reads["n"] += 1
+            if reads["n"] == 1:
+                return real_read(self, *args, **kwargs)  # type: ignore[arg-type]
+            # Simulate an external writer that updated Projection after the
+            # initial observation and remains stable afterwards.
+            return '{"managed": 999, "arr": [2], "user": "added"}'
+        return real_read(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "read_text", flaky_read)
+
+    controller = Controller(load_config(cfg_path))
+    code = controller.run_once()
+
+    assert code == 0
+    # Read via bytes to avoid the Path.read_text monkeypatch used by this test.
+    assert json.loads(projection.read_bytes()) == {
+        "managed": 1,
+        "arr": [2, 1],
+        "user": "added",
+    }

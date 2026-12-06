@@ -78,7 +78,7 @@ def test_filesystem_failure_after_success_marks_not_ready_and_recovers(
     def boom(*args: object, **kwargs: object) -> None:
         raise OSError("disk full")
 
-    monkeypatch.setattr("insister.controller.atomic_write_text", boom)
+    monkeypatch.setattr("insister.controller.prepare_atomic_text", boom)
     with pytest.raises(OSError, match="disk full"):
         controller.reconcile_document("app", reason="manual")
 
@@ -89,8 +89,8 @@ def test_filesystem_failure_after_success_marks_not_ready_and_recovers(
 
     # Recovery after failure.
     monkeypatch.setattr(
-        "insister.controller.atomic_write_text",
-        __import__("insister.fs", fromlist=["atomic_write_text"]).atomic_write_text,
+        "insister.controller.prepare_atomic_text",
+        __import__("insister.fs", fromlist=["prepare_atomic_text"]).prepare_atomic_text,
     )
     controller.reconcile_document("app", reason="manual")
     assert controller.ready
