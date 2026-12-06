@@ -1,3 +1,9 @@
+## [1.0.1](https://github.com/disafronov/insister/compare/v1.0.0...v1.0.1) (2026-12-06)
+
+### Bug Fixes
+
+* prevent lost projection updates during concurrent writes ([47c22da](https://github.com/disafronov/insister/commit/47c22dab4f93ca665b4a43bf7cfd92c894a98ad3)), closes [#4](https://github.com/disafronov/insister/issues/4)
+
 ## 1.0.0 (2026-12-06)
 
 ### Features
