@@ -74,8 +74,8 @@ def _remove_readiness_file(path: Path | None) -> None:
         return
     try:
         path.unlink(missing_ok=True)
-    except OSError:
-        LOG.warning("readiness_file_remove_failed", extra={"path": str(path)})
+    except OSError as exc:
+        LOG.warning("readiness_file_remove_failed path=%s error=%s", path, exc)
 
 
 def _cmd_validate(config_path: Path) -> int:
@@ -116,10 +116,7 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
             try:
                 _write_readiness_file(readiness_file)
             except OSError as exc:
-                LOG.error(
-                    "readiness_file_write_failed",
-                    extra={"path": str(readiness_file), "error": str(exc)},
-                )
+                LOG.error("readiness_file_write_failed path=%s error=%s", readiness_file, exc)
                 _remove_readiness_file(readiness_file)
                 return 1
         else:
@@ -148,8 +145,7 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
                         was_ready = True
                     except OSError as exc:
                         LOG.error(
-                            "readiness_file_write_failed",
-                            extra={"path": str(readiness_file), "error": str(exc)},
+                            "readiness_file_write_failed path=%s error=%s", readiness_file, exc
                         )
                         was_ready = False
                 elif not is_ready and was_ready:

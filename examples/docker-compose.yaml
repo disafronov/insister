@@ -39,7 +39,11 @@ services:
     volumes:
       - ./config:/config:ro
       - app-data:/shared
-      - insister-state:/state
+      - type: volume
+        source: insister-state
+        target: /state
+        volume:
+          nocopy: true
     healthcheck:
       test: ["CMD", "insister", "health", "--readiness-file", "/state/ready"]
       interval: 5s
