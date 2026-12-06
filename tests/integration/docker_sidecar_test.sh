@@ -84,7 +84,7 @@ docker volume create "$SHARED_VOL" >/dev/null
 docker volume create "$STATE_VOL" >/dev/null
 docker run --rm \
   -v "$SHARED_VOL:/shared" \
-  -v "$STATE_VOL:/state" \
+  --mount "type=volume,src=${STATE_VOL},dst=/state,volume-nocopy=true" \
   alpine:3.20 \
   sh -c 'chown 1000:1000 /shared /state && ls -ld /shared /state'
 
@@ -96,7 +96,7 @@ docker run -d --name "$INSISTER_CTR" \
   --user 1000:1000 \
   -v "$TMPDIR/config:/config:ro" \
   -v "$SHARED_VOL:/shared" \
-  -v "$STATE_VOL:/state" \
+  --mount "type=volume,src=${STATE_VOL},dst=/state,volume-nocopy=true" \
   "$IMAGE" \
   reconcile --config /config/insister.yaml --readiness-file /state/ready >/dev/null
 
