@@ -380,6 +380,5 @@ Run a focused test:
 uv run python -m pytest -v tests/test_merge.py::test_ownership_transition_as_specified
 ```
 
-## License
+<!-- trigger -->
 
-Apache-2.0. See [LICENSE](LICENSE).
