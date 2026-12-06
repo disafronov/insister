@@ -15,7 +15,45 @@ cleanup() {
   docker volume rm -f "$SHARED_VOL" "$STATE_VOL" >/dev/null 2>&1 || true
   rm -rf "$TMPDIR"
 }
-trap cleanup EXIT
+
+dump_diagnostics() {
+  echo "=== diagnostics ==="
+  docker ps -a --filter "name=${PREFIX}" --format 'table {{.Names}}\t{{.Status}}\t{{.Image}}' 2>&1 || true
+  for ctr in "$INSISTER_CTR" "$APP_CTR"; do
+    echo "--- inspect ${ctr} ---"
+    docker inspect --format 'status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}} error={{.State.Error}}' "$ctr" 2>&1 || true
+  done
+  echo "--- insister logs ---"
+  docker logs "$INSISTER_CTR" 2>&1 || true
+  echo "--- app logs ---"
+  docker logs "$APP_CTR" 2>&1 || true
+  echo "--- volume metadata (no config contents) ---"
+  docker run --rm \
+    -v "$SHARED_VOL:/shared" \
+    -v "$STATE_VOL:/state" \
+    alpine:3.20 \
+    sh -c '
+      set -eu
+      ls -lan /shared /state || true
+      for f in /shared/app.json /state/ready; do
+        if [ -e "$f" ]; then
+          echo "FILE $f"
+          stat -c "name=%n uid=%u gid=%g mode=%a type=%F size=%s" "$f" || true
+        else
+          echo "MISSING $f"
+        fi
+      done
+    ' 2>&1 || true
+}
+
+on_exit() {
+  status=$?
+  if [ "$status" -ne 0 ]; then
+    dump_diagnostics || true
+  fi
+  cleanup || true
+}
+trap on_exit EXIT
 
 require_cmd() {
   command -v "$1" >/dev/null 2>&1 || { echo "missing command: $1" >&2; exit 1; }
@@ -36,6 +74,10 @@ watch:
   debounce_ms: 50
   reconcile_interval_seconds: 1
 YAML
+
+# Make fixture config readable by the non-root container UID (mktemp creates 0700).
+chmod 755 "$TMPDIR" "$TMPDIR/config"
+chmod 644 "$TMPDIR/config"/*
 
 # Explicit shared-volume ownership (no 0777).
 docker volume create "$SHARED_VOL" >/dev/null
