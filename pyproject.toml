@@ -4,7 +4,7 @@ build-backend = "uv_build"
 
 [project]
 name = "insister"
-version = "0.1.0"
+version = "1.0.0"
 description = "Lightweight declarative configuration reconciler for mutable structured configuration files."
 readme = "README.md"
 license = { file = "LICENSE" }
