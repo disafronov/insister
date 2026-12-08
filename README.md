@@ -179,13 +179,14 @@ Document entry:
 
 Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~`, `~1` for `/`).
 
-Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected.
+Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected. Path conflicts are validated statically at startup using symlink-resolved identities. The filesystem can change after startup (for example, symlink retargeting or remounts), so this check cannot guarantee that two configured paths never refer to the same file later.
 
 Runtime notes:
 
 - Policy/configuration is immutable after startup. To change `policy`, document paths, or watch settings, restart the Insister process/container.
 - Base and Projection are re-read from disk on every reconciliation pass.
 - Document paths are interpreted relative to the process working directory, not the configuration file directory. Prefer absolute paths, especially in containers.
+- Configured paths are used as written: `..` is not collapsed lexically, because POSIX applies `..` after resolving symlinks. For example, `link/../file` follows the symlink target directory.
 - For Kubernetes ConfigMap/Secret mounts, updates may appear as directory/symlink swaps. Insister watches configured parent directories and also runs periodic reconciliation, so updates are applied without restart (eventual, bounded by `watch` settings).
 
 ## CLI
