@@ -185,6 +185,7 @@ Runtime notes:
 
 - Policy/configuration is immutable after startup. To change `policy`, document paths, or watch settings, restart the Insister process/container.
 - Base and Projection are re-read from disk on every reconciliation pass.
+- Document paths are interpreted relative to the process working directory, not the configuration file directory. Prefer absolute paths, especially in containers.
 - For Kubernetes ConfigMap/Secret mounts, updates may appear as directory/symlink swaps. Insister watches configured parent directories and also runs periodic reconciliation, so updates are applied without restart (eventual, bounded by `watch` settings).
 
 ## CLI
@@ -380,6 +381,4 @@ Run a focused test:
 ```bash
 uv run python -m pytest -v tests/test_merge.py::test_ownership_transition_as_specified
 ```
-
-<!-- trigger -->
 
