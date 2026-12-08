@@ -2,11 +2,18 @@
 
 from __future__ import annotations
 
+from importlib.metadata import version
+
 import insister
 
 
 def test_public_api_exports() -> None:
     assert insister.__all__ == ["MergePolicy", "__version__", "reconcile"]
+
+
+def test_version_matches_package_metadata() -> None:
+    # The package version must have a single source of truth.
+    assert insister.__version__ == version("insister")
 
 
 def test_public_api_reconcile() -> None:
