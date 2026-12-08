@@ -318,3 +318,33 @@ documents:
     # A later reconciliation cannot restore unmanaged data that was already lost.
     controller.reconcile_document("app", reason="manual")
     assert _load_json(projection) == {"managed": 1}
+
+
+def test_dotdot_after_symlinked_directory_uses_posix_resolution(tmp_path: Path) -> None:
+    """``link/..`` must resolve through the symlink, not lexically."""
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    other = tmp_path / "other"
+    (other / "dir").mkdir(parents=True)
+    _write(other / "base.json", '{"managed": 7}')
+    (mount / "link").symlink_to(other / "dir")
+    # Decoy at the lexically normalized location.
+    _write(mount / "base.json", '{"managed": 99}')
+
+    projection = tmp_path / "app.json"
+    cfg_path = tmp_path / "insister.yaml"
+    _write(
+        cfg_path,
+        f"""
+documents:
+  - name: app
+    base: {mount}/link/../base.json
+    projection: {projection}
+""",
+    )
+
+    config = load_config(cfg_path)
+    assert config.documents[0].base == mount / "link" / ".." / "base.json"
+
+    assert Controller(config).run_once() == 0
+    assert _load_json(projection) == {"managed": 7}

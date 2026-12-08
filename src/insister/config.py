@@ -41,13 +41,30 @@ class InsisterConfig:
     watch: WatchConfig = WatchConfig()
 
 
-def _normalize_path(value: str) -> Path:
-    """Normalize a configured path lexically without resolving symlinks.
+def _configured_path(value: str) -> Path:
+    """Build the filesystem path exactly as configured.
 
-    Symlinks are intentionally preserved: Kubernetes ConfigMap mounts expose
-    files through versioned symlink targets that change on update.
+    ``..`` must not be collapsed lexically: POSIX resolves symlinks before
+    applying ``..``, so ``link/../file`` can select a different file than the
+    lexically normalized path. Symlinks are intentionally preserved because
+    Kubernetes ConfigMap mounts expose files through versioned symlink targets
+    that change on update.
     """
-    return Path(os.path.normpath(value))
+    return Path(value)
+
+
+def _path_identity(path: Path) -> Path:
+    """Return the symlink-resolved identity of a configured path.
+
+    Identity is used only for static conflict validation at startup. It never
+    replaces the configured path used for filesystem access, so dynamic
+    Kubernetes symlinks keep working. Filesystem changes after startup can
+    invalidate this check; runtime conflicts are outside its scope.
+    """
+    try:
+        return Path(os.path.realpath(path))
+    except OSError:
+        return Path(os.path.abspath(path))
 
 
 def _expect_mapping(value: Any, *, context: str) -> dict[str, Any]:
@@ -137,9 +154,9 @@ def _parse_document(value: Any, *, index: int) -> DocumentConfig:
     if not isinstance(projection, str) or not projection.strip():
         raise ConfigError(f"{context}.projection must be a non-empty string path")
 
-    base_path = _normalize_path(base)
-    projection_path = _normalize_path(projection)
-    if base_path == projection_path:
+    base_path = _configured_path(base)
+    projection_path = _configured_path(projection)
+    if _path_identity(base_path) == _path_identity(projection_path):
         raise ConfigError(
             f"{context} has conflicting paths: base and projection must not be the same ({base!r})"
         )
@@ -173,23 +190,23 @@ def load_config(path: Path) -> InsisterConfig:
     documents = tuple(_parse_document(item, index=i) for i, item in enumerate(docs_raw))
 
     names: set[str] = set()
-    projections: set[Path] = set()
-    bases: set[Path] = set()
+    projection_ids: set[Path] = set()
+    base_ids: set[Path] = set()
     for doc in documents:
         if doc.name in names:
             raise ConfigError(f"Duplicate document name: {doc.name!r}")
         names.add(doc.name)
 
-        proj_norm = doc.projection
-        base_norm = doc.base
-        if proj_norm in projections:
-            raise ConfigError(f"Conflicting/duplicate projection path: {str(proj_norm)!r}")
-        if proj_norm in bases or base_norm in projections:
+        projection_id = _path_identity(doc.projection)
+        base_id = _path_identity(doc.base)
+        if projection_id in projection_ids:
+            raise ConfigError(f"Conflicting/duplicate projection path: {str(projection_id)!r}")
+        if projection_id in base_ids or base_id in projection_ids:
             raise ConfigError(
                 f"Conflicting document paths: base/projection paths overlap ({doc.name!r})"
             )
-        projections.add(proj_norm)
-        bases.add(base_norm)
+        projection_ids.add(projection_id)
+        base_ids.add(base_id)
 
     watch = _parse_watch(mapping.get("watch"))
     return InsisterConfig(documents=documents, watch=watch)
