@@ -88,19 +88,3 @@ def prepare_atomic_text(path: Path, content: str, *, encoding: str = "utf-8") ->
         raise
 
     return PreparedAtomicText(path=path, tmp_path=tmp_path)
-
-
-def atomic_write_text(path: Path, content: str, *, encoding: str = "utf-8") -> None:
-    """Atomically write text to ``path``.
-
-    The content is written to a temporary file in the destination directory,
-    flushed, fsynced, and then atomically replaces the destination.
-
-    Existing file permissions and ownership are preserved where supported.
-    """
-    prepared = prepare_atomic_text(path, content, encoding=encoding)
-    try:
-        prepared.commit()
-    except Exception:
-        prepared.discard()
-        raise
