@@ -420,7 +420,7 @@ wheels = [
 
 [[package]]
 name = "insister"
-version = "1.0.3"
+version = "1.0.4"
 source = { editable = "." }
 dependencies = [
     { name = "deepmerge" },
