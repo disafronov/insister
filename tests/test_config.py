@@ -184,7 +184,8 @@ documents:
         load_config(cfg)
 
 
-def test_document_paths_are_normalized(tmp_path: Path) -> None:
+def test_document_paths_preserve_configured_segments(tmp_path: Path) -> None:
+    """Configured paths must not collapse '..', which POSIX resolves after symlinks."""
     cfg = _write(
         tmp_path,
         "c.yaml",
@@ -198,7 +199,7 @@ documents:
 
     config = load_config(cfg)
 
-    assert config.documents[0].base == tmp_path / "base.yaml"
+    assert config.documents[0].base == Path(f"{tmp_path}/sub/../base.yaml")
     assert config.documents[0].projection == tmp_path / "out.yaml"
 
 
@@ -219,3 +220,117 @@ documents:
     )
     with pytest.raises(ConfigError, match=r"contradict|unreachable|replace"):
         load_config(cfg)
+
+
+def test_conflicting_paths_through_different_symlinks_rejected(tmp_path: Path) -> None:
+    """Two symlinks to the same file must be treated as the same document path."""
+    target = _write(tmp_path, "target.yaml", "managed: 1\n")
+    base_link = tmp_path / "base-link.yaml"
+    projection_link = tmp_path / "projection-link.yaml"
+    base_link.symlink_to(target)
+    projection_link.symlink_to(target)
+
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: app
+    base: {base_link}
+    projection: {projection_link}
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|same"):
+        load_config(cfg)
+
+
+def test_conflicting_projection_paths_through_symlinks_rejected(tmp_path: Path) -> None:
+    """Different documents must not share one file through symlink aliases."""
+    target = _write(tmp_path, "target.yaml", "managed: 1\n")
+    first = tmp_path / "first.yaml"
+    second = tmp_path / "second.yaml"
+    first.symlink_to(target)
+    second.symlink_to(target)
+
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: a
+    base: {tmp_path}/a.base.yaml
+    projection: {first}
+  - name: b
+    base: {tmp_path}/b.base.yaml
+    projection: {second}
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|duplicate|projection"):
+        load_config(cfg)
+
+
+def test_conflicting_paths_around_symlinked_directory_rejected(tmp_path: Path) -> None:
+    """``link/..`` refers to the symlink target directory, not the link parent."""
+    target_dir = tmp_path / "other" / "dir"
+    target_dir.mkdir(parents=True)
+    _write(tmp_path / "other", "base.yaml", "managed: 1\n")
+    mount = tmp_path / "mount"
+    mount.mkdir()
+    (mount / "link").symlink_to(target_dir)
+
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: app
+    base: {mount}/link/../base.yaml
+    projection: {tmp_path}/other/base.yaml
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|same"):
+        load_config(cfg)
+
+
+def test_relative_and_absolute_aliases_conflict(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cwd-relative path and the equivalent absolute path must conflict."""
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: app
+    base: base.yaml
+    projection: {tmp_path}/base.yaml
+""",
+    )
+    monkeypatch.chdir(tmp_path)
+
+    with pytest.raises(ConfigError, match=r"conflict|same"):
+        load_config(cfg)
+
+
+def test_missing_projection_paths_do_not_conflict(tmp_path: Path) -> None:
+    """Identity checks must not fail or collapse distinct missing paths."""
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: app
+    base: {tmp_path}/base.yaml
+    projection: {tmp_path}/missing/out.json
+  - name: other
+    base: {tmp_path}/other-base.yaml
+    projection: {tmp_path}/missing/other.json
+""",
+    )
+
+    config = load_config(cfg)
+    assert config.documents[0].projection == tmp_path / "missing" / "out.json"
+    assert config.documents[1].projection == tmp_path / "missing" / "other.json"
