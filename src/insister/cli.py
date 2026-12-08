@@ -7,6 +7,7 @@ import logging
 import signal
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
@@ -69,13 +70,54 @@ def _write_readiness_file(path: Path) -> None:
     path.write_text("ready\n", encoding="utf-8")
 
 
-def _remove_readiness_file(path: Path | None) -> None:
+def _remove_readiness_file(path: Path | None) -> bool:
+    """Remove a readiness file, returning whether it is absent afterwards.
+
+    A missing file counts as success. Filesystem errors are reported and
+    returned to the caller so readiness state is not treated as synchronized
+    until removal actually succeeded.
+    """
     if path is None:
-        return
+        return True
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:
-        LOG.warning("readiness_file_remove_failed path=%s error=%s", path, exc)
+        LOG.error("readiness_file_remove_failed path=%s error=%s", path, exc)
+        return False
+    return True
+
+
+def _remove_stale_readiness_file(readiness_file: Path | None, *, required: bool) -> int | None:
+    """Remove a stale readiness file, optionally failing startup on error."""
+    if readiness_file is None:
+        return None
+    if _remove_readiness_file(readiness_file):
+        return None
+    LOG.error("readiness_file_stale_remove_failed path=%s", readiness_file)
+    if not required:
+        return None
+    print(
+        f"Cannot remove stale readiness file {readiness_file}; refusing to start.",
+        file=sys.stderr,
+    )
+    return 1
+
+
+def _remove_readiness_file_on_exit(path: Path | None, *, attempts: int = 3) -> bool:
+    """Best-effort removal after the publisher thread has stopped.
+
+    Once running, retries are handled by the readiness loop. At shutdown there
+    is no loop left, so a couple of immediate retries are the only remaining
+    chance to remove the marker. A persistent filesystem failure is reported and
+    the marker may stay behind; no success is logged in that case.
+    """
+    for attempt in range(attempts):
+        if _remove_readiness_file(path):
+            return True
+        if attempt + 1 < attempts:
+            time.sleep(0.05)
+    LOG.error("readiness_file_exit_cleanup_failed path=%s", path)
+    return False
 
 
 def _cmd_validate(config_path: Path) -> int:
@@ -97,9 +139,34 @@ def _cmd_health(readiness_file: Path) -> int:
     return 1
 
 
+def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
+    """Keep the readiness file in sync with controller state until shutdown."""
+    was_ready = False
+    while not controller.stop_requested:
+        is_ready = controller.ready
+        if is_ready and not was_ready and not controller.stop_requested:
+            try:
+                _write_readiness_file(readiness_file)
+                LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
+                was_ready = True
+            except OSError as exc:
+                LOG.error("readiness_file_write_failed path=%s error=%s", readiness_file, exc)
+                was_ready = False
+        elif not is_ready and was_ready and _remove_readiness_file(readiness_file):
+            # Removal is retried until it succeeds: readiness is synchronized
+            # only once the marker is actually gone.
+            LOG.warning("readiness_file_removed", extra={"path": str(readiness_file)})
+            was_ready = False
+        controller._stop_event.wait(timeout=0.2)
+    # Final cleanup is performed by the main thread after join.
+
+
 def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None) -> int:
-    # Never trust a stale readiness file from a previous run.
-    _remove_readiness_file(readiness_file)
+    # Never trust a stale readiness file from a previous run, and do not start
+    # when it cannot be removed.
+    failure = _remove_stale_readiness_file(readiness_file, required=True)
+    if failure is not None:
+        return failure
 
     try:
         config = load_config(config_path)
@@ -133,29 +200,9 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
 
     readiness_thread: threading.Thread | None = None
     if readiness_file is not None:
-
-        def _sync_readiness() -> None:
-            was_ready = False
-            while not controller.stop_requested:
-                is_ready = controller.ready
-                if is_ready and not was_ready and not controller.stop_requested:
-                    try:
-                        _write_readiness_file(readiness_file)
-                        LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
-                        was_ready = True
-                    except OSError as exc:
-                        LOG.error(
-                            "readiness_file_write_failed path=%s error=%s", readiness_file, exc
-                        )
-                        was_ready = False
-                elif not is_ready and was_ready:
-                    _remove_readiness_file(readiness_file)
-                    LOG.warning("readiness_file_removed", extra={"path": str(readiness_file)})
-                    was_ready = False
-                controller._stop_event.wait(timeout=0.2)
-            # Final cleanup is performed by the main thread after join.
-
-        readiness_thread = threading.Thread(target=_sync_readiness, daemon=True)
+        readiness_thread = threading.Thread(
+            target=_publish_readiness, args=(controller, readiness_file), daemon=True
+        )
         readiness_thread.start()
 
     try:
@@ -165,7 +212,7 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
         if readiness_thread is not None:
             # Wait for readiness publisher to exit before final cleanup.
             readiness_thread.join()
-        _remove_readiness_file(readiness_file)
+        _remove_readiness_file_on_exit(readiness_file)
 
 
 def main(argv: list[str] | None = None) -> int:
