@@ -13,7 +13,7 @@ help: ## Show this help
 	@grep -E '^[a-zA-Z_-]+:.*?## .*$$' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "%-16s %s\n", $$1, $$2}'
 
 install: ## Install dependencies into the local uv environment
-	$(UV) sync --extra dev
+	$(UV) sync --group dev
 
 format: ## Format code
 	$(RUFF) format src tests
