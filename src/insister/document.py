@@ -105,8 +105,13 @@ def _load_yaml(text: str) -> JsonValue:
     try:
         loader = _DuplicateKeySafeLoader(text)
         try:
+            # Some PyYAML loader methods are untyped, but their runtime API is stable.
+            # Reject empty streams explicitly: an empty or comment-only file is
+            # not an explicit null document and must not wipe a valid Projection.
+            if not loader.check_data():  # type: ignore[no-untyped-call]
+                raise DocumentError("Document is empty")
+            data = loader.get_data()
             # Reject multi-document YAML streams explicitly.
-            data = loader.get_data() if loader.check_data() else None  # type: ignore[no-untyped-call]
             if loader.check_data():  # type: ignore[no-untyped-call]
                 raise DocumentError("YAML multi-document streams are not supported")
         finally:

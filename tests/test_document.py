@@ -71,6 +71,18 @@ def test_reject_multi_document_yaml() -> None:
         parse_document_text("---\na: 1\n---\nb: 2\n", fmt="yaml", source="test")
 
 
+@pytest.mark.parametrize("text", ["", "# comment only\n", "   \n\n"])
+def test_reject_empty_yaml_document(text: str) -> None:
+    # An empty stream must not be interpreted as an explicit null document:
+    # an empty Base would otherwise wipe a valid Projection.
+    with pytest.raises(DocumentError, match=r"empty"):
+        parse_document_text(text, fmt="yaml", source="test")
+
+
+def test_allow_explicit_yaml_null_document() -> None:
+    assert parse_document_text("null\n", fmt="yaml", source="test") is None
+
+
 def test_dump_yaml_round_trip() -> None:
     data = {"a": 1, "b": [True, None, "x"]}
     text = dumps_document(data, fmt="yaml")
