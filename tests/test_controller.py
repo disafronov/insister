@@ -91,6 +91,28 @@ documents:
     assert _load_json(projection) == {"user": "keep"}
 
 
+def test_comment_only_base_does_not_overwrite_projection(tmp_path: Path) -> None:
+    """An empty (comment-only) Base must be an error, not a null document."""
+    base = tmp_path / "base.yaml"
+    projection = tmp_path / "projection.json"
+    cfg_path = tmp_path / "insister.yaml"
+    _write(base, "# declarative values will be added later\n")
+    _write(projection, '{"user": "keep"}')
+    _write(
+        cfg_path,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+""",
+    )
+
+    code = Controller(load_config(cfg_path)).run_once()
+    assert code == 1
+    assert _load_json(projection) == {"user": "keep"}
+
+
 def test_no_write_when_semantically_identical(tmp_path: Path) -> None:
     base = tmp_path / "base.json"
     projection = tmp_path / "projection.json"
