@@ -2,14 +2,13 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from insister.jsonptr import parse_json_pointer
 from insister.merge import MergePolicy
-
-SUPPORTED_FORMATS = {".json", ".json5", ".yaml", ".yml"}
 
 
 class ConfigError(ValueError):
@@ -40,6 +39,15 @@ class InsisterConfig:
 
     documents: tuple[DocumentConfig, ...]
     watch: WatchConfig = WatchConfig()
+
+
+def _normalize_path(value: str) -> Path:
+    """Normalize a configured path lexically without resolving symlinks.
+
+    Symlinks are intentionally preserved: Kubernetes ConfigMap mounts expose
+    files through versioned symlink targets that change on update.
+    """
+    return Path(os.path.normpath(value))
 
 
 def _expect_mapping(value: Any, *, context: str) -> dict[str, Any]:
@@ -129,8 +137,8 @@ def _parse_document(value: Any, *, index: int) -> DocumentConfig:
     if not isinstance(projection, str) or not projection.strip():
         raise ConfigError(f"{context}.projection must be a non-empty string path")
 
-    base_path = Path(base)
-    projection_path = Path(projection)
+    base_path = _normalize_path(base)
+    projection_path = _normalize_path(projection)
     if base_path == projection_path:
         raise ConfigError(
             f"{context} has conflicting paths: base and projection must not be the same ({base!r})"
