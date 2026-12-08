@@ -181,3 +181,39 @@ def test_schedule_after_stop_does_not_start_reconciliation(
 
     assert controller._pending == {}
     assert not started.wait(timeout=0.2)
+
+
+def test_concurrent_stop_calls_do_not_deadlock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    controller = _make_controller(tmp_path)
+    started = threading.Event()
+    release = threading.Event()
+    finished = threading.Event()
+    monkeypatch.setattr(
+        controller, "reconcile_document", _blocking_reconcile(started, release, finished)
+    )
+
+    controller._schedule("app")
+    assert started.wait(timeout=2)
+
+    barrier = threading.Barrier(2)
+
+    def stopper() -> None:
+        barrier.wait()
+        controller.stop()
+
+    threads = [threading.Thread(target=stopper) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    try:
+        for thread in threads:
+            thread.join(timeout=0.2)
+            assert thread.is_alive(), "stop returned while reconciliation was running"
+    finally:
+        release.set()
+    for thread in threads:
+        thread.join(timeout=2)
+        assert not thread.is_alive()
+    assert finished.is_set()
+    assert controller._pending == {}
