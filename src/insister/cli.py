@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import os
 import signal
 import sys
 import threading
@@ -12,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 from insister import __version__
-from insister.config import ConfigError, load_config
+from insister.config import ConfigError, InsisterConfig, _path_identity, load_config
 from insister.controller import Controller
 
 LOG = logging.getLogger("insister")
@@ -87,6 +88,45 @@ def _remove_readiness_file(path: Path | None) -> bool:
     return True
 
 
+def _same_file(left: Path, right: Path) -> bool:
+    """Compare paths by identity, including symlinks, ``..`` and hard links."""
+    try:
+        return os.path.samefile(left, right)
+    except OSError:
+        # Missing paths cannot be compared by inode; fall back to resolved names.
+        return _path_identity(left) == _path_identity(right)
+
+
+def _readiness_conflicts(
+    readiness_file: Path, config_path: Path, config: InsisterConfig | None
+) -> list[str]:
+    """Return configured paths that refer to the readiness file."""
+    conflicts: list[str] = []
+    if _same_file(readiness_file, config_path):
+        conflicts.append(f"configuration file ({config_path})")
+    if config is not None:
+        for doc in config.documents:
+            if _same_file(readiness_file, doc.base):
+                conflicts.append(f"base of document {doc.name!r} ({doc.base})")
+            if _same_file(readiness_file, doc.projection):
+                conflicts.append(f"projection of document {doc.name!r} ({doc.projection})")
+    return conflicts
+
+
+def _report_readiness_conflict(readiness_file: Path, conflicts: list[str]) -> int:
+    detail = "; ".join(conflicts)
+    LOG.error(
+        "readiness_file_conflict",
+        extra={"path": str(readiness_file), "conflicts": conflicts},
+    )
+    print(
+        f"Readiness file {readiness_file} conflicts with {detail}; "
+        "refusing to modify the conflicting path.",
+        file=sys.stderr,
+    )
+    return 2
+
+
 def _remove_stale_readiness_file(readiness_file: Path | None, *, required: bool) -> int | None:
     """Remove a stale readiness file, optionally failing startup on error."""
     if readiness_file is None:
@@ -139,6 +179,27 @@ def _cmd_health(readiness_file: Path) -> int:
     return 1
 
 
+def _prepare_readiness_file(
+    readiness_file: Path | None, config_path: Path, config: InsisterConfig | None
+) -> int | None:
+    """Validate the readiness path and clear a stale file before startup.
+
+    Returns a non-zero exit code when the run must not start, or ``None`` when
+    it is safe to proceed. No destructive operation happens before the conflict
+    checks, so an overlapping readiness path is never modified.
+    """
+    if readiness_file is None:
+        return None
+    conflicts = _readiness_conflicts(readiness_file, config_path, config)
+    if conflicts:
+        return _report_readiness_conflict(readiness_file, conflicts)
+    if config is None:
+        # Document paths are unknown until the configuration loads.
+        return None
+    # Never trust a stale readiness file from a previous run.
+    return _remove_stale_readiness_file(readiness_file, required=True)
+
+
 def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
     """Keep the readiness file in sync with controller state until shutdown."""
     was_ready = False
@@ -162,9 +223,8 @@ def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
 
 
 def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None) -> int:
-    # Never trust a stale readiness file from a previous run, and do not start
-    # when it cannot be removed.
-    failure = _remove_stale_readiness_file(readiness_file, required=True)
+    # Detect the config-file overlap before any destructive operation.
+    failure = _prepare_readiness_file(readiness_file, config_path, None)
     if failure is not None:
         return failure
 
@@ -173,7 +233,13 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     except ConfigError as exc:
         LOG.error("config_invalid", extra={"path": str(config_path), "error": str(exc)})
         print(f"Configuration is invalid: {exc}", file=sys.stderr)
+        _remove_stale_readiness_file(readiness_file, required=False)
         return 2
+
+    # Check Base/Projection overlaps, then clear the stale readiness file.
+    failure = _prepare_readiness_file(readiness_file, config_path, config)
+    if failure is not None:
+        return failure
 
     controller = Controller(config)
 
