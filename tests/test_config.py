@@ -148,6 +148,60 @@ documents:
         load_config(cfg)
 
 
+def test_aliased_base_and_projection_paths_rejected(tmp_path: Path) -> None:
+    """Lexically different paths that resolve to the same file must conflict."""
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: a
+    base: {tmp_path}/sub/../same.yaml
+    projection: {tmp_path}/same.yaml
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|same"):
+        load_config(cfg)
+
+
+def test_aliased_projection_paths_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: a
+    base: {tmp_path}/a.base.yaml
+    projection: {tmp_path}/out/../out.yaml
+  - name: b
+    base: {tmp_path}/b.base.yaml
+    projection: {tmp_path}/out.yaml
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|duplicate|projection"):
+        load_config(cfg)
+
+
+def test_document_paths_are_normalized(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "c.yaml",
+        f"""
+documents:
+  - name: a
+    base: {tmp_path}/sub/../base.yaml
+    projection: {tmp_path}/out.yaml
+""",
+    )
+
+    config = load_config(cfg)
+
+    assert config.documents[0].base == tmp_path / "base.yaml"
+    assert config.documents[0].projection == tmp_path / "out.yaml"
+
+
 def test_contradictory_nested_overrides_rejected(tmp_path: Path) -> None:
     cfg = _write(
         tmp_path,
