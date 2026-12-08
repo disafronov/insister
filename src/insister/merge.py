@@ -101,13 +101,36 @@ def _json_equal(left: JsonValue, right: JsonValue) -> bool:  # noqa: PLR0911
     return False
 
 
+def _freeze(value: JsonValue) -> tuple[object, ...]:
+    """Return a hashable key consistent with :func:`_json_equal` semantics."""
+    if value is None:
+        return ("null",)
+    if isinstance(value, bool):
+        return ("bool", value)
+    if isinstance(value, (int, float)):
+        # bool is handled above; _json_equal compares int and float numerically.
+        return ("number", value)
+    if isinstance(value, str):
+        return ("string", value)
+    if isinstance(value, list):
+        return ("array", tuple(_freeze(item) for item in value))
+    if isinstance(value, dict):
+        return ("object", tuple(sorted((key, _freeze(item)) for key, item in value.items())))
+    raise TypeError(f"Unsupported value type: {type(value).__name__}")
+
+
 def _array_union(base_list: list[JsonValue], projection_list: list[JsonValue]) -> list[JsonValue]:
     """Union arrays by keeping projection items and appending missing base items."""
     # Preserve existing projection elements (including duplicates) and order.
     merged = list(projection_list)
+    # Hash-based membership keeps reconciliation linear in array sizes. Values
+    # are already validated as JSON-compatible by reconcile().
+    seen = {_freeze(item) for item in merged}
     for item in base_list:
-        if not any(_json_equal(item, existing) for existing in merged):
+        key = _freeze(item)
+        if key not in seen:
             merged.append(copy.deepcopy(item))
+            seen.add(key)
     return merged
 
 
