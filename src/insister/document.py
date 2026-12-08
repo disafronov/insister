@@ -51,7 +51,8 @@ def _safe_json_error(exc: Exception) -> str:
 def _load_json(text: str, *, json5_mode: bool) -> JsonValue:
     try:
         if json5_mode:
-            # json5.loads supports object_hook/object_pairs_hook via same API as json.loads.
+            # json5.loads accepts object_pairs_hook at runtime, but its type
+            # stubs do not declare the hook argument.
             return json5.loads(text, object_pairs_hook=_json_object_pairs_hook)  # type: ignore[arg-type]
         return json.loads(text, object_pairs_hook=_json_object_pairs_hook)
     except DocumentError:
