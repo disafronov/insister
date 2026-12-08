@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import copy
 import logging
 import threading
@@ -102,8 +101,6 @@ class Controller:
         self._stop_requested: bool = False
         self._pending: dict[str, threading.Timer] = {}
         self._pending_lock = threading.Lock()
-        # Precomputed path -> document names index rebuilt when watching starts.
-        self._watch_index: dict[Path, frozenset[str]] = {}
         self._debounce_seconds = max(config.watch.debounce_ms, 0) / 1000.0
 
     @property
@@ -169,34 +166,18 @@ class Controller:
         except Exception:
             logger.exception("reconciliation_failed", extra={"document": name, "reason": "watch"})
 
-    def _build_watch_index(self) -> dict[Path, frozenset[str]]:
-        """Map configured and resolved document paths to document names."""
-        index: dict[Path, set[str]] = {}
-        for doc in self.config.documents:
-            for path in (doc.base, doc.projection):
-                index.setdefault(path, set()).add(doc.name)
-                with contextlib.suppress(OSError):
-                    index.setdefault(path.resolve(), set()).add(doc.name)
-        return {path: frozenset(names) for path, names in index.items()}
-
     def _document_names_for_path(self, changed: Path) -> frozenset[str]:
-        """Return document names affected by a changed path.
+        """Return documents whose configured paths currently resolve to a path.
 
-        The index covers configured paths and their startup resolutions. A
-        symlink target can change while the controller runs, so when both
-        lookups miss, compare against the current resolutions of configured
-        paths instead of trusting the cached resolution.
+        Symlinks can be re-pointed while the controller runs. Any precomputed
+        resolution would be stale and could both miss documents that now share
+        a target and report documents that no longer do, so resolution is done
+        per event.
         """
-        names = self._watch_index.get(changed)
-        if names is not None:
-            return names
         try:
             resolved = changed.resolve()
         except OSError:
             return frozenset()
-        names = self._watch_index.get(resolved)
-        if names is not None:
-            return names
         matched: set[str] = set()
         for doc in self.config.documents:
             for path in (doc.base, doc.projection):
@@ -239,8 +220,6 @@ class Controller:
         for directory in sorted(dirs):
             directory.mkdir(parents=True, exist_ok=True)
             self._observer.schedule(handler, str(directory), recursive=False)
-        # Build after directory creation so resolved paths are stable.
-        self._watch_index = self._build_watch_index()
         self._observer.start()
 
     def reconcile_document(self, name: str, *, reason: str) -> None:

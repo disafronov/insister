@@ -19,9 +19,11 @@ class _TrackingController(Controller):
     def __init__(self, config: InsisterConfig) -> None:
         super().__init__(config)
         self.reasons: list[str] = []
+        self.calls: list[tuple[str, str]] = []
 
     def reconcile_document(self, name: str, *, reason: str) -> None:
         self.reasons.append(reason)
+        self.calls.append((name, reason))
         super().reconcile_document(name, reason=reason)
 
 
@@ -63,6 +65,13 @@ def _build_configmap_mount(root: Path, version: str, content: str) -> Path:
     return visible
 
 
+def _retarget(link: Path, target: str) -> None:
+    """Atomically re-point a symlink."""
+    tmp_link = link.with_name(f"{link.name}.tmp")
+    tmp_link.symlink_to(target)
+    os.replace(tmp_link, link)
+
+
 def _run_controller(controller: Controller) -> threading.Thread:
     thread = threading.Thread(target=controller.run, daemon=True)
     thread.start()
@@ -73,6 +82,12 @@ def _stop_controller(controller: Controller, thread: threading.Thread) -> None:
     controller.stop()
     thread.join(timeout=5)
     assert not thread.is_alive()
+
+
+def _wait_idle(controller: Controller, timeout: float = 2.0) -> None:
+    """Wait until debounce timers have drained."""
+    assert _wait_for(lambda: not controller._pending, timeout=timeout)
+    time.sleep(0.1)
 
 
 def test_watcher_tracks_dynamic_symlink_target(tmp_path: Path) -> None:
@@ -191,5 +206,163 @@ watch:
         assert os.readlink(base) == "..data/base.json"
 
         assert _wait_for(lambda: _load_json(projection).get("managed") == 2)
+    finally:
+        _stop_controller(controller, thread)
+
+
+def test_watcher_reconciles_all_documents_with_shared_new_target(tmp_path: Path) -> None:
+    """Re-pointing one symlink at another document's target affects both."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    target_a = config_dir / "target-a.json"
+    target_b = config_dir / "target-b.json"
+    _write(target_a, '{"managed": "a"}')
+    _write(target_b, '{"managed": "b"}')
+    base_a = config_dir / "base-a.json"
+    base_b = config_dir / "base-b.json"
+    base_a.symlink_to("target-a.json")
+    base_b.symlink_to("target-b.json")
+    projection_a = tmp_path / "app-a.json"
+    projection_b = tmp_path / "app-b.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: a
+    base: {base_a}
+    projection: {projection_a}
+  - name: b
+    base: {base_b}
+    projection: {projection_b}
+watch:
+  debounce_ms: 20
+  reconcile_interval_seconds: 60
+""",
+    )
+
+    controller = _TrackingController(load_config(cfg))
+    thread = _run_controller(controller)
+    try:
+        assert _wait_for(
+            lambda: (
+                projection_a.exists()
+                and projection_b.exists()
+                and _load_json(projection_a).get("managed") == "a"
+                and _load_json(projection_b).get("managed") == "b"
+            )
+        )
+
+        _retarget(base_a, "target-b.json")
+        assert _wait_for(lambda: _load_json(projection_a).get("managed") == "b")
+
+        # The shared target now feeds both documents; both must react.
+        _write(target_b, '{"managed": "b2"}')
+        assert _wait_for(
+            lambda: (
+                _load_json(projection_a).get("managed") == "b2"
+                and _load_json(projection_b).get("managed") == "b2"
+            )
+        )
+    finally:
+        _stop_controller(controller, thread)
+
+
+def test_watcher_matches_symlink_target_on_another_configured_path(tmp_path: Path) -> None:
+    """An event on a configured path must also match documents resolving to it."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    shared = config_dir / "shared.json"
+    target_b = config_dir / "target-b.json"
+    _write(shared, '{"managed": "s1"}')
+    _write(target_b, '{"managed": "t1"}')
+    base_b = config_dir / "base-b.json"
+    base_b.symlink_to("target-b.json")
+    projection_a = tmp_path / "app-a.json"
+    projection_b = tmp_path / "app-b.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: a
+    base: {shared}
+    projection: {projection_a}
+  - name: b
+    base: {base_b}
+    projection: {projection_b}
+watch:
+  debounce_ms: 20
+  reconcile_interval_seconds: 60
+""",
+    )
+
+    controller = _TrackingController(load_config(cfg))
+    thread = _run_controller(controller)
+    try:
+        assert _wait_for(
+            lambda: (
+                projection_a.exists()
+                and projection_b.exists()
+                and _load_json(projection_a).get("managed") == "s1"
+                and _load_json(projection_b).get("managed") == "t1"
+            )
+        )
+
+        _retarget(base_b, "shared.json")
+        assert _wait_for(lambda: _load_json(projection_b).get("managed") == "s1")
+
+        # The event path is document A's configured path and document B's
+        # current symlink target at the same time.
+        _write(shared, '{"managed": "s2"}')
+        assert _wait_for(
+            lambda: (
+                _load_json(projection_a).get("managed") == "s2"
+                and _load_json(projection_b).get("managed") == "s2"
+            )
+        )
+    finally:
+        _stop_controller(controller, thread)
+
+
+def test_watcher_ignores_stale_symlink_target(tmp_path: Path) -> None:
+    """An event on the old target must not trigger an unnecessary reconciliation."""
+    config_dir = tmp_path / "config"
+    config_dir.mkdir()
+    target_a = config_dir / "target-a.json"
+    target_b = config_dir / "target-b.json"
+    _write(target_a, '{"managed": 1}')
+    _write(target_b, '{"managed": 1}')
+    base = config_dir / "base.json"
+    base.symlink_to("target-a.json")
+    projection = tmp_path / "app.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+watch:
+  debounce_ms: 20
+  reconcile_interval_seconds: 60
+""",
+    )
+
+    controller = _TrackingController(load_config(cfg))
+    thread = _run_controller(controller)
+    try:
+        assert _wait_for(lambda: projection.exists() and _load_json(projection)["managed"] == 1)
+
+        _retarget(base, "target-b.json")
+        _wait_idle(controller)
+        controller.calls.clear()
+
+        # The old target is no longer read by any document.
+        _write(target_a, '{"managed": 2}')
+        time.sleep(0.5)
+
+        assert ("app", "watch") not in controller.calls
     finally:
         _stop_controller(controller, thread)
