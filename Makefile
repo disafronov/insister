@@ -1,7 +1,6 @@
 .DEFAULT_GOAL := help
 
 UV := uv
-PYTHON := $(UV) run python
 PYTEST := $(UV) run python -m pytest
 RUFF := $(UV) run ruff
 MYPY := $(UV) run mypy
