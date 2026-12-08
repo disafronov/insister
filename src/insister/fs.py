@@ -22,9 +22,10 @@ def fsync_path(path: Path) -> None:
 class PreparedAtomicText:
     """A fully prepared temporary file ready for atomic replacement.
 
-    The temporary file has been written, flushed, fsynced, and had permissions
-    and ownership applied. Committing performs only the atomic replace and a
-    best-effort directory fsync, minimizing the race window before publication.
+    The temporary file has been written, flushed, given the destination mode
+    and ownership (verified), and fsynced. Committing performs only the atomic
+    replace and a best-effort directory fsync, minimizing the race window
+    before publication.
     """
 
     path: Path

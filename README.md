@@ -210,12 +210,16 @@ insister health --readiness-file /state/ready
 Exit codes:
 
 - `0` — success / ready
-- `1` — reconciliation/health failure (including invalid Base/Projection or reconciliation errors in one-shot mode)
-- `2` — invalid configuration or CLI usage error
+- `1` — reconciliation/health failure (including invalid Base/Projection or reconciliation errors in one-shot mode), or a stale readiness file that cannot be removed at startup
+- `2` — invalid configuration, CLI usage error, or a readiness file path that conflicts with the configuration or a managed document path
 
 Readiness (`--readiness-file` / `insister health`) means the last full reconciliation pass across all configured documents completed without errors. If any document fails, readiness becomes not ready until a subsequent full pass succeeds. In continuous mode Insister keeps running and retries via watch/periodic reconciliation.
 
-Signals `SIGTERM` and `SIGINT` are handled gracefully in continuous mode.
+The readiness file must be a separate path. Insister refuses to start when `--readiness-file` refers to the configuration file, to the Base or Projection of any document, or to the same file through a relative path, `..`, symlink, or hard link (exit code `2`). Conflict checks run before any file is removed or written, so the conflicting file is never modified.
+
+A stale readiness file from a previous run is removed at startup. If it cannot be removed, the run fails with exit code `1` rather than starting with an unreliable readiness state. While running, failed removals are retried and are never logged as successful; only a persistent filesystem failure can leave a stale marker behind.
+
+Signals `SIGTERM` and `SIGINT` are handled gracefully in continuous mode. Shutdown cancels queued debounce timers and waits for an in-flight reconciliation (including one that was running when the signal arrived) to finish before exiting.
 
 ## Docker deployment
 
@@ -333,6 +337,9 @@ Recommended:
 Notes:
 
 - Insister creates a missing Projection file with mode `0600` by default (then enforces managed content). Existing file permissions are preserved on overwrite.
+- Existing Projection ownership (UID/GID) is preserved as well, and setuid/setgid bits survive the ownership change because mode is applied after `chown()`.
+- The prepared file's attributes are verified before publication. If the required mode or ownership cannot be preserved (for example a `chown()` that the running user is not allowed to perform to a different owner), the existing Projection is left untouched and reconciliation reports an error; a temporary file is never published with unexpected attributes.
+- Preserving ACLs, extended attributes, and SELinux labels is not part of this contract.
 - The published image runs as non-root UID/GID `10001:10001` by default; examples may use an explicit UID/GID to match the application image.
 
 ## Error and recovery behavior
