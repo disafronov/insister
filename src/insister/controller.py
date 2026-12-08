@@ -101,6 +101,9 @@ class Controller:
         self._stop_requested: bool = False
         self._pending: dict[str, threading.Timer] = {}
         self._pending_lock = threading.Lock()
+        # Scheduled reconciliations currently executing. Kept under the same
+        # lock as _pending so shutdown can take a consistent snapshot.
+        self._active_reconciles: set[threading.Thread] = set()
         self._debounce_seconds = max(config.watch.debounce_ms, 0) / 1000.0
 
     @property
@@ -139,14 +142,23 @@ class Controller:
         with self._pending_lock:
             timers = list(self._pending.values())
             self._pending.clear()
+            active = list(self._active_reconciles)
         for timer in timers:
             timer.cancel()
+        current = threading.current_thread()
+        waiting: set[threading.Thread] = {timer for timer in timers if timer is not current}
+        waiting.update(thread for thread in active if thread is not current)
+        # Joining outside the lock lets callbacks finish their bookkeeping.
+        for thread in waiting:
+            thread.join()
 
     def _schedule(self, name: str) -> None:
-        if self.stop_requested:
-            return
         delay = self._debounce_seconds
         with self._pending_lock:
+            # Re-check under the lock: stop() may have started between the event
+            # and timer registration.
+            if self.stop_requested:
+                return
             existing = self._pending.get(name)
             if existing is not None:
                 existing.cancel()
@@ -156,15 +168,25 @@ class Controller:
             timer.start()
 
     def _run_scheduled(self, name: str) -> None:
+        current = threading.current_thread()
         with self._pending_lock:
-            # This timer is the current thread while its callback runs. Only
-            # remove the marker if a newer timer has not replaced it already.
-            if self._pending.get(name) is threading.current_thread():
+            # A newer timer may have replaced this one, or shutdown may have
+            # started while this timer was waking up.
+            if self._pending.get(name) is not current:
+                return
+            if self.stop_requested:
                 self._pending.pop(name, None)
+                return
+            self._active_reconciles.add(current)
         try:
             self.reconcile_document(name, reason="watch")
         except Exception:
             logger.exception("reconciliation_failed", extra={"document": name, "reason": "watch"})
+        finally:
+            with self._pending_lock:
+                self._active_reconciles.discard(current)
+                if self._pending.get(name) is current:
+                    self._pending.pop(name, None)
 
     def _document_names_for_path(self, changed: Path) -> frozenset[str]:
         """Return documents whose configured paths currently resolve to a path.
