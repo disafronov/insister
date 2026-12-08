@@ -180,6 +180,13 @@ class Controller:
         return {path: frozenset(names) for path, names in index.items()}
 
     def _document_names_for_path(self, changed: Path) -> frozenset[str]:
+        """Return document names affected by a changed path.
+
+        The index covers configured paths and their startup resolutions. A
+        symlink target can change while the controller runs, so when both
+        lookups miss, compare against the current resolutions of configured
+        paths instead of trusting the cached resolution.
+        """
         names = self._watch_index.get(changed)
         if names is not None:
             return names
@@ -187,7 +194,19 @@ class Controller:
             resolved = changed.resolve()
         except OSError:
             return frozenset()
-        return self._watch_index.get(resolved, frozenset())
+        names = self._watch_index.get(resolved)
+        if names is not None:
+            return names
+        matched: set[str] = set()
+        for doc in self.config.documents:
+            for path in (doc.base, doc.projection):
+                try:
+                    if path.resolve() == resolved:
+                        matched.add(doc.name)
+                        break
+                except OSError:
+                    continue
+        return frozenset(matched)
 
     def _on_fs_event(self, event: FileSystemEvent) -> None:
         if event.is_directory:
