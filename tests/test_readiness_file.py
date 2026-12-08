@@ -1,8 +1,9 @@
-"""Regression tests for readiness-file removal failures."""
+"""Regression tests for readiness-file path handling and removal failures."""
 
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
 from pathlib import Path
@@ -25,22 +26,107 @@ def _load_json(path: Path) -> dict[str, object]:
     return data
 
 
-def _write_config(tmp_path: Path) -> tuple[Path, Path, Path]:
+def _write_config(tmp_path: Path, base_value: str | None = None) -> tuple[Path, Path, Path]:
     base = tmp_path / "base.json"
     projection = tmp_path / "projection.json"
     config = tmp_path / "insister.yaml"
     _write(base, '{"managed": 1}')
     _write(projection, '{"managed": 999, "user": "keep"}')
+    if base_value is None:
+        base_value = str(base)
     _write(
         config,
         f"""
 documents:
   - name: app
-    base: {base}
+    base: {base_value}
     projection: {projection}
 """,
     )
     return config, base, projection
+
+
+def _snapshot(*paths: Path) -> dict[Path, tuple[bytes, int]]:
+    return {path: (path.read_bytes(), path.stat().st_mode) for path in paths}
+
+
+def _assert_snapshot(snapshot: dict[Path, tuple[bytes, int]]) -> None:
+    for path, (content, mode) in snapshot.items():
+        assert path.exists(), f"{path} was removed"
+        assert path.read_bytes() == content, f"{path} content changed"
+        assert path.stat().st_mode == mode, f"{path} mode changed"
+
+
+@pytest.mark.parametrize("overlap", ["config", "base", "projection"])
+def test_readiness_file_overlap_is_rejected_without_modifying_files(
+    tmp_path: Path, overlap: str
+) -> None:
+    config, base, projection = _write_config(tmp_path)
+    readiness = {"config": config, "base": base, "projection": projection}[overlap]
+    before = _snapshot(config, base, projection)
+
+    code = cli_main(
+        ["reconcile", "--config", str(config), "--once", "--readiness-file", str(readiness)]
+    )
+
+    assert code == 2
+    _assert_snapshot(before)
+
+
+def test_readiness_file_relative_path_overlap_is_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, base, projection = _write_config(tmp_path)
+    before = _snapshot(config, base, projection)
+    monkeypatch.chdir(tmp_path)
+
+    code = cli_main(["reconcile", "--config", str(config), "--once", "--readiness-file", base.name])
+
+    assert code == 2
+    _assert_snapshot(before)
+
+
+def test_readiness_file_dotdot_alias_overlap_is_rejected(tmp_path: Path) -> None:
+    (tmp_path / "sub").mkdir()
+    base_value = str(tmp_path / "sub" / ".." / "base.json")
+    config, base, projection = _write_config(tmp_path, base_value=base_value)
+    before = _snapshot(config, base, projection)
+
+    code = cli_main(["reconcile", "--config", str(config), "--once", "--readiness-file", str(base)])
+
+    assert code == 2
+    _assert_snapshot(before)
+
+
+def test_readiness_file_symlink_overlap_is_rejected(tmp_path: Path) -> None:
+    config, base, projection = _write_config(tmp_path)
+    readiness = tmp_path / "ready-link"
+    readiness.symlink_to(base)
+    before = _snapshot(config, base, projection)
+
+    code = cli_main(
+        ["reconcile", "--config", str(config), "--once", "--readiness-file", str(readiness)]
+    )
+
+    assert code == 2
+    assert readiness.is_symlink()
+    assert readiness.resolve() == base.resolve()
+    _assert_snapshot(before)
+
+
+def test_readiness_file_hardlink_overlap_is_rejected(tmp_path: Path) -> None:
+    config, base, projection = _write_config(tmp_path)
+    readiness = tmp_path / "ready-hardlink"
+    os.link(base, readiness)
+    before = _snapshot(config, base, projection)
+
+    code = cli_main(
+        ["reconcile", "--config", str(config), "--once", "--readiness-file", str(readiness)]
+    )
+
+    assert code == 2
+    assert os.path.samefile(readiness, base)
+    _assert_snapshot(before)
 
 
 def test_remove_readiness_file_reports_failure(tmp_path: Path) -> None:
@@ -49,68 +135,6 @@ def test_remove_readiness_file_reports_failure(tmp_path: Path) -> None:
 
     assert _remove_readiness_file(readiness) is False
     assert readiness.is_dir()
-
-
-def test_readiness_removal_is_retried_until_success(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    config, _, _ = _write_config(tmp_path)
-    readiness = tmp_path / "ready"
-    attempts = 0
-    removed = threading.Event()
-    real_unlink = Path.unlink
-
-    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
-        nonlocal attempts
-        if self == readiness and self.exists():
-            attempts += 1
-            if attempts == 1:
-                raise OSError("temporarily busy")
-            real_unlink(self, missing_ok=missing_ok)
-            removed.set()
-            return
-        real_unlink(self, missing_ok=missing_ok)
-
-    monkeypatch.setattr(Path, "unlink", flaky_unlink)
-
-    def fake_run(self: Controller) -> int:
-        self.reconcile_all(reason="startup")
-        assert self.ready
-        deadline = time.time() + 5
-        while not readiness.exists() and time.time() < deadline:
-            time.sleep(0.01)
-        assert readiness.exists()
-        # Force a transition to not-ready while the readiness publisher runs.
-        state = self._states["app"]
-        state.last_success = False
-        self._refresh_ready()
-        assert removed.wait(timeout=5)
-        self.stop()
-        return 0
-
-    monkeypatch.setattr(Controller, "run", fake_run)
-
-    code = cli_main(["reconcile", "--config", str(config), "--readiness-file", str(readiness)])
-
-    assert code == 0
-    assert attempts >= 2
-    assert not readiness.exists()
-
-
-def test_startup_fails_when_stale_readiness_cannot_be_removed(tmp_path: Path) -> None:
-    config, _, projection = _write_config(tmp_path)
-    readiness = tmp_path / "ready"
-    readiness.mkdir()
-    projection_before = projection.read_bytes()
-
-    code = cli_main(
-        ["reconcile", "--config", str(config), "--once", "--readiness-file", str(readiness)]
-    )
-
-    assert code == 1
-    assert readiness.is_dir()
-    assert projection.read_bytes() == projection_before
-    assert _load_json(projection) == {"managed": 999, "user": "keep"}
 
 
 def test_readiness_write_is_retried_after_transient_failure(
@@ -188,3 +212,65 @@ def test_exit_cleanup_retries_readiness_removal(
     assert code == 0
     assert attempts >= 2
     assert not readiness.exists()
+
+
+def test_readiness_removal_is_retried_until_success(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    config, _, _ = _write_config(tmp_path)
+    readiness = tmp_path / "ready"
+    attempts = 0
+    removed = threading.Event()
+    real_unlink = Path.unlink
+
+    def flaky_unlink(self: Path, missing_ok: bool = False) -> None:
+        nonlocal attempts
+        if self == readiness and self.exists():
+            attempts += 1
+            if attempts == 1:
+                raise OSError("temporarily busy")
+            real_unlink(self, missing_ok=missing_ok)
+            removed.set()
+            return
+        real_unlink(self, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, "unlink", flaky_unlink)
+
+    def fake_run(self: Controller) -> int:
+        self.reconcile_all(reason="startup")
+        assert self.ready
+        deadline = time.time() + 5
+        while not readiness.exists() and time.time() < deadline:
+            time.sleep(0.01)
+        assert readiness.exists()
+        # Force a transition to not-ready while the readiness publisher runs.
+        state = self._states["app"]
+        state.last_success = False
+        self._refresh_ready()
+        assert removed.wait(timeout=5)
+        self.stop()
+        return 0
+
+    monkeypatch.setattr(Controller, "run", fake_run)
+
+    code = cli_main(["reconcile", "--config", str(config), "--readiness-file", str(readiness)])
+
+    assert code == 0
+    assert attempts >= 2
+    assert not readiness.exists()
+
+
+def test_startup_fails_when_stale_readiness_cannot_be_removed(tmp_path: Path) -> None:
+    config, _, projection = _write_config(tmp_path)
+    readiness = tmp_path / "ready"
+    readiness.mkdir()
+    projection_before = projection.read_bytes()
+
+    code = cli_main(
+        ["reconcile", "--config", str(config), "--once", "--readiness-file", str(readiness)]
+    )
+
+    assert code == 1
+    assert readiness.is_dir()
+    assert projection.read_bytes() == projection_before
+    assert _load_json(projection) == {"managed": 999, "user": "keep"}
