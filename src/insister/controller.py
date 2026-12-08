@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import contextlib
+import copy
 import logging
 import threading
 import time
@@ -52,15 +54,13 @@ def _read_text_if_exists(path: Path) -> str | None:
 def _load_document_for_reconcile(path: Path, *, kind: str) -> Any:
     try:
         return load_document(path)
-    except FileNotFoundError:
-        raise
-    except DocumentError:
+    except (FileNotFoundError, DocumentError):
         raise
     except OSError as exc:
         raise DocumentError(f"Cannot read {kind} document {path}: {exc}") from exc
 
 
-def _collect_diff_paths(_base: Any, before: Any, after: Any, prefix: str = "") -> list[str]:
+def _collect_diff_paths(before: Any, after: Any, prefix: str = "") -> list[str]:
     """Collect a small set of changed JSON Pointer paths for logging.
 
     This is intentionally shallow/compact: it reports paths where the reconciled
@@ -81,7 +81,7 @@ def _collect_diff_paths(_base: Any, before: Any, after: Any, prefix: str = "") -
         if key not in before:
             out.append(child)
             continue
-        out.extend(_collect_diff_paths(None, before[key], after[key], child))
+        out.extend(_collect_diff_paths(before[key], after[key], child))
         if len(out) >= 20:
             return out[:20]
     return out[:20]
@@ -100,9 +100,10 @@ class Controller:
         self._ready_lock = threading.Lock()
         # Plain flag for signal handlers (threading.Event.set() is not signal-safe).
         self._stop_requested: bool = False
-        self._threads: list[threading.Thread] = []
         self._pending: dict[str, threading.Timer] = {}
         self._pending_lock = threading.Lock()
+        # Precomputed path -> document names index rebuilt when watching starts.
+        self._watch_index: dict[Path, frozenset[str]] = {}
         self._debounce_seconds = max(config.watch.debounce_ms, 0) / 1000.0
 
     @property
@@ -159,42 +160,34 @@ class Controller:
 
     def _run_scheduled(self, name: str) -> None:
         with self._pending_lock:
-            current = self._pending.get(name)
-            if current is not None and not current.is_alive():
-                # Timer thread is this thread; remove marker.
+            # This timer is the current thread while its callback runs. Only
+            # remove the marker if a newer timer has not replaced it already.
+            if self._pending.get(name) is threading.current_thread():
                 self._pending.pop(name, None)
         try:
             self.reconcile_document(name, reason="watch")
         except Exception:
             logger.exception("reconciliation_failed", extra={"document": name, "reason": "watch"})
 
-    def _paths_for_document(self, doc: DocumentConfig) -> set[Path]:
-        # Monitor the files themselves and their parent dirs' resolved paths.
-        paths = {doc.base, doc.projection}
-        resolved: set[Path] = set()
-        for p in paths:
-            resolved.add(p)
-            import contextlib  # noqa: PLC0415
-
-            with contextlib.suppress(OSError):
-                resolved.add(p.resolve())
-        return resolved
-
-    def _document_names_for_path(self, changed: Path) -> list[str]:
-        names: list[str] = []
+    def _build_watch_index(self) -> dict[Path, frozenset[str]]:
+        """Map configured and resolved document paths to document names."""
+        index: dict[Path, set[str]] = {}
         for doc in self.config.documents:
-            watched = self._paths_for_document(doc)
-            if changed in watched:
-                names.append(doc.name)
-                continue
-            # Also match by basename in watched parent dirs (events may report temp names).
-            try:
-                changed_resolved = changed.resolve()
-            except OSError:
-                changed_resolved = changed
-            if changed_resolved in watched:
-                names.append(doc.name)
-        return names
+            for path in (doc.base, doc.projection):
+                index.setdefault(path, set()).add(doc.name)
+                with contextlib.suppress(OSError):
+                    index.setdefault(path.resolve(), set()).add(doc.name)
+        return {path: frozenset(names) for path, names in index.items()}
+
+    def _document_names_for_path(self, changed: Path) -> frozenset[str]:
+        names = self._watch_index.get(changed)
+        if names is not None:
+            return names
+        try:
+            resolved = changed.resolve()
+        except OSError:
+            return frozenset()
+        return self._watch_index.get(resolved, frozenset())
 
     def _on_fs_event(self, event: FileSystemEvent) -> None:
         if event.is_directory:
@@ -212,13 +205,6 @@ class Controller:
         affected: set[str] = set()
         for p in paths:
             affected.update(self._document_names_for_path(p))
-            # Also map by parent dir + filename equality against configured names.
-            for doc in self.config.documents:
-                if p.name in {doc.base.name, doc.projection.name} and p.parent in (
-                    doc.base.parent,
-                    doc.projection.parent,
-                ):
-                    affected.add(doc.name)
 
         for name in affected:
             logger.debug("fs_event", extra={"document": name, "event_type": event.event_type})
@@ -234,6 +220,8 @@ class Controller:
         for directory in sorted(dirs):
             directory.mkdir(parents=True, exist_ok=True)
             self._observer.schedule(handler, str(directory), recursive=False)
+        # Build after directory creation so resolved paths are stable.
+        self._watch_index = self._build_watch_index()
         self._observer.start()
 
     def reconcile_document(self, name: str, *, reason: str) -> None:
@@ -282,7 +270,7 @@ class Controller:
             projection_text_before = _read_text_if_exists(doc.projection)
             if projection_text_before is None:
                 projection_missing = True
-                projection = copy_json_compatible(base)
+                projection = copy.deepcopy(base)
             else:
                 projection = parse_projection_text(projection_text_before, doc.projection)
         except DocumentError as exc:
@@ -355,7 +343,7 @@ class Controller:
                         )
                     projection_missing = current_text is None
                     if projection_missing:
-                        projection = copy_json_compatible(base)
+                        projection = copy.deepcopy(base)
                     else:
                         try:
                             assert current_text is not None
@@ -385,7 +373,7 @@ class Controller:
                     continue
 
                 prepared.commit()
-                changed_paths = _collect_diff_paths(base, projection, reconciled)
+                changed_paths = _collect_diff_paths(projection, reconciled)
             except Exception:
                 prepared.discard()
                 raise
@@ -491,12 +479,6 @@ class _WatchHandler(FileSystemEventHandler):
             self._controller._on_fs_event(event)
         except Exception:
             logger.exception("watch_dispatch_error")
-
-
-def copy_json_compatible(value: Any) -> Any:
-    import copy  # noqa: PLC0415
-
-    return copy.deepcopy(value)
 
 
 def parse_projection_text(text: str, path: Path) -> Any:
