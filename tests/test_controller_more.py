@@ -112,6 +112,34 @@ watch:
     assert ok
 
 
+def test_debounce_timer_marker_is_removed_after_run(tmp_path: Path) -> None:
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 1}')
+    _write(projection, '{"managed": 1}')
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+watch:
+  debounce_ms: 10
+  reconcile_interval_seconds: 60
+""",
+    )
+
+    controller = Controller(load_config(cfg))
+    controller._schedule("app")
+    timer = controller._pending["app"]
+    timer.join(timeout=5)
+
+    assert not timer.is_alive()
+    assert controller._pending == {}
+
+
 def test_atomic_replacement_of_base_is_observed(tmp_path: Path) -> None:
     base = tmp_path / "base.json"
     projection = tmp_path / "projection.json"
