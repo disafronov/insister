@@ -224,6 +224,16 @@ def test_boolean_not_equal_to_numeric_true_false_variants() -> None:
     assert result == {"items": [True, False, 1, 0]}
 
 
+def test_array_union_membership_matches_structural_equality() -> None:
+    """Membership uses JSON equality: 1 == 1.0, but True != 1."""
+    base = {"items": [True, 1, 1.0, {"a": [1]}, [1, {"b": 2}]]}
+    projection = {"items": [1.0, {"a": [1]}, [1, {"b": 2}]]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [1.0, {"a": [1]}, [1, {"b": 2}], True]}
+
+
 def test_array_union_with_nested_objects_and_arrays() -> None:
     """Nested compound elements use structural matching."""
     base = {"items": [[1, {"x": True}], {"k": [2, 3]}]}
