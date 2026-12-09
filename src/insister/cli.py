@@ -127,15 +127,13 @@ def _report_readiness_conflict(readiness_file: Path, conflicts: list[str]) -> in
     return 2
 
 
-def _remove_stale_readiness_file(readiness_file: Path | None, *, required: bool) -> int | None:
-    """Remove a stale readiness file, optionally failing startup on error."""
+def _remove_stale_readiness_file(readiness_file: Path | None) -> int | None:
+    """Remove a stale readiness file, failing startup when removal is impossible."""
     if readiness_file is None:
         return None
     if _remove_readiness_file(readiness_file):
         return None
     LOG.error("readiness_file_stale_remove_failed path=%s", readiness_file)
-    if not required:
-        return None
     print(
         f"Cannot remove stale readiness file {readiness_file}; refusing to start.",
         file=sys.stderr,
@@ -197,7 +195,7 @@ def _prepare_readiness_file(
         # Document paths are unknown until the configuration loads.
         return None
     # Never trust a stale readiness file from a previous run.
-    return _remove_stale_readiness_file(readiness_file, required=True)
+    return _remove_stale_readiness_file(readiness_file)
 
 
 def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
@@ -233,7 +231,10 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     except ConfigError as exc:
         LOG.error("config_invalid", extra={"path": str(config_path), "error": str(exc)})
         print(f"Configuration is invalid: {exc}", file=sys.stderr)
-        _remove_stale_readiness_file(readiness_file, required=False)
+        # The configured Base/Projection paths are unknown without a valid
+        # configuration, so the readiness path cannot be proven safe to remove.
+        # Leave it untouched: a stale marker may survive, but user data is never
+        # deleted to clean readiness.
         return 2
 
     # Check Base/Projection overlaps, then clear the stale readiness file.

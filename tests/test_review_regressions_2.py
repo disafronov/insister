@@ -107,9 +107,12 @@ def test_filesystem_failure_after_success_marks_not_ready_and_recovers(
     assert _load_json(projection)["a"] == 2
 
 
-def test_stale_readiness_file_removed_before_invalid_config_oneshot(
-    tmp_path: Path,
-) -> None:
+def test_invalid_config_preserves_existing_readiness_file(tmp_path: Path) -> None:
+    """Without a valid configuration the readiness path cannot be proven safe.
+
+    Removing it could delete a managed Base or Projection, so the stale marker
+    is left in place; user data must never be destroyed to clean readiness.
+    """
     readiness = tmp_path / "ready"
     readiness.write_text("ready\n", encoding="utf-8")
     bad_cfg = tmp_path / "missing.yaml"
@@ -119,7 +122,7 @@ def test_stale_readiness_file_removed_before_invalid_config_oneshot(
     )
 
     assert code == 2
-    assert not readiness.exists()
+    assert readiness.read_text(encoding="utf-8") == "ready\n"
 
 
 def test_failed_oneshot_removes_stale_readiness_file(tmp_path: Path) -> None:

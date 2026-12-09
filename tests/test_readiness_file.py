@@ -137,6 +137,44 @@ def test_remove_readiness_file_reports_failure(tmp_path: Path) -> None:
     assert readiness.is_dir()
 
 
+@pytest.mark.parametrize("overlap", ["base", "projection"])
+def test_invalid_config_does_not_remove_overlapping_readiness_path(
+    tmp_path: Path, overlap: str
+) -> None:
+    """An invalid configuration must not make the readiness path destructive.
+
+    The document paths are valid, but the configuration is rejected for another
+    reason. Since the configured paths cannot be validated when loading fails,
+    the readiness path must be left untouched even if it matches Base or
+    Projection.
+    """
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    config = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 1}')
+    _write(projection, '{"managed": 999, "user": "keep"}')
+    _write(
+        config,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+watch:
+  debounce_ms: -1
+""",
+    )
+    readiness = {"base": base, "projection": projection}[overlap]
+    before = _snapshot(config, base, projection)
+
+    code = cli_main(
+        ["reconcile", "--config", str(config), "--once", "--readiness-file", str(readiness)]
+    )
+
+    assert code == 2
+    _assert_snapshot(before)
+
+
 def test_readiness_write_is_retried_after_transient_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
