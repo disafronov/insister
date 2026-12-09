@@ -203,9 +203,14 @@ def _prepare_readiness_file(
 def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
     """Keep the readiness file in sync with controller state until shutdown."""
     was_ready = False
+    # A failed write may still have created the marker. Readiness is
+    # existence-based, so a partially written file also counts as ready and
+    # must be removed when the controller becomes not ready.
+    marker_may_exist = False
     while not controller.stop_requested:
         is_ready = controller.ready
         if is_ready and not was_ready and not controller.stop_requested:
+            marker_may_exist = True
             try:
                 _write_readiness_file(readiness_file)
                 LOG.info("readiness_file_written", extra={"path": str(readiness_file)})
@@ -213,11 +218,17 @@ def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
             except OSError as exc:
                 LOG.error("readiness_file_write_failed path=%s error=%s", readiness_file, exc)
                 was_ready = False
-        elif not is_ready and was_ready and _remove_readiness_file(readiness_file):
+        elif (
+            not is_ready
+            and (was_ready or marker_may_exist)
+            and _remove_readiness_file(readiness_file)
+        ):
             # Removal is retried until it succeeds: readiness is synchronized
             # only once the marker is actually gone.
-            LOG.warning("readiness_file_removed", extra={"path": str(readiness_file)})
+            if was_ready:
+                LOG.warning("readiness_file_removed", extra={"path": str(readiness_file)})
             was_ready = False
+            marker_may_exist = False
         controller._stop_event.wait(timeout=0.2)
     # Final cleanup is performed by the main thread after join.
 

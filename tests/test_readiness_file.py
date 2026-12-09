@@ -206,6 +206,59 @@ def test_health_rejects_non_regular_file(tmp_path: Path) -> None:
     assert cli_main(["health", "--readiness-file", str(readiness)]) == 1
 
 
+def test_partial_readiness_write_is_removed_when_not_ready(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A write that creates the marker and then fails must not leave it behind.
+
+    The readiness contract is existence-based, so a partially written marker is
+    still reported as ready. If the controller becomes not ready afterwards, the
+    marker must be removed even though publication never succeeded.
+    """
+    config, _, _ = _write_config(tmp_path)
+    readiness = tmp_path / "ready"
+    attempted = threading.Event()
+    real_write = Path.write_text
+
+    def failing_write(
+        self: Path,
+        data: str,
+        encoding: str | None = None,
+        errors: str | None = None,
+        newline: str | None = None,
+    ) -> int:
+        if self == readiness:
+            # Simulate a failed write that already created the marker.
+            real_write(self, "rea", encoding, errors, newline)
+            attempted.set()
+            raise OSError("write failed after creating the marker")
+        return real_write(self, data, encoding, errors, newline)
+
+    monkeypatch.setattr(Path, "write_text", failing_write)
+
+    def fake_run(self: Controller) -> int:
+        self.reconcile_all(reason="startup")
+        assert self.ready
+        assert attempted.wait(timeout=5)
+        # Simulate a failed reconciliation after the marker was left behind.
+        state = self._states["app"]
+        state.last_success = False
+        self._refresh_ready()
+        deadline = time.time() + 5
+        while readiness.exists() and time.time() < deadline:
+            time.sleep(0.01)
+        assert not readiness.exists()
+        self.stop()
+        return 0
+
+    monkeypatch.setattr(Controller, "run", fake_run)
+
+    code = cli_main(["reconcile", "--config", str(config), "--readiness-file", str(readiness)])
+
+    assert code == 0
+    assert not readiness.exists()
+
+
 def test_readiness_write_is_retried_after_transient_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
