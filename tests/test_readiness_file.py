@@ -175,6 +175,37 @@ watch:
     _assert_snapshot(before)
 
 
+def test_health_accepts_regular_readiness_file(tmp_path: Path) -> None:
+    readiness = tmp_path / "ready"
+    readiness.write_text("ready\n", encoding="utf-8")
+
+    assert cli_main(["health", "--readiness-file", str(readiness)]) == 0
+
+
+def test_health_accepts_symlink_to_regular_readiness_file(tmp_path: Path) -> None:
+    target = tmp_path / "ready-target"
+    target.write_text("ready\n", encoding="utf-8")
+    readiness = tmp_path / "ready"
+    readiness.symlink_to(target)
+
+    assert cli_main(["health", "--readiness-file", str(readiness)]) == 0
+
+
+def test_health_rejects_directory(tmp_path: Path) -> None:
+    readiness = tmp_path / "ready"
+    readiness.mkdir()
+
+    assert cli_main(["health", "--readiness-file", str(readiness)]) == 1
+
+
+@pytest.mark.skipif(not hasattr(os, "mkfifo"), reason="mkfifo is not available")
+def test_health_rejects_non_regular_file(tmp_path: Path) -> None:
+    readiness = tmp_path / "ready"
+    os.mkfifo(readiness)
+
+    assert cli_main(["health", "--readiness-file", str(readiness)]) == 1
+
+
 def test_readiness_write_is_retried_after_transient_failure(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

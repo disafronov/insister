@@ -170,7 +170,9 @@ def _cmd_validate(config_path: Path) -> int:
 
 
 def _cmd_health(readiness_file: Path) -> int:
-    if readiness_file.exists():
+    # Readiness is signalled by the regular file created by the controller.
+    # A directory (or another non-regular object) at that path is not a marker.
+    if readiness_file.is_file():
         print("ready")
         return 0
     print("not ready", file=sys.stderr)
