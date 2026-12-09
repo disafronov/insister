@@ -217,7 +217,11 @@ Readiness (`--readiness-file` / `insister health`) means the last full reconcili
 
 The readiness file must be a separate path. Insister refuses to start when `--readiness-file` refers to the configuration file, to the Base or Projection of any document, or to the same file through a relative path, `..`, symlink, or hard link (exit code `2`). Conflict checks run before any file is removed or written, so the conflicting file is never modified.
 
-A stale readiness file from a previous run is removed at startup. If it cannot be removed, the run fails with exit code `1` rather than starting with an unreliable readiness state. While running, failed removals are retried and are never logged as successful; only a persistent filesystem failure can leave a stale marker behind.
+A stale readiness file from a previous run is removed at startup. If it cannot be removed, the run fails with exit code `1` rather than starting with an unreliable readiness state. While running, failed removals are retried and are never logged as successful; a failed publication that already created the marker is cleaned up when readiness is lost, so only a persistent filesystem failure can leave a stale marker behind.
+
+When the configuration itself is invalid, the configured Base and Projection paths are unknown, so the readiness path cannot be proven safe to remove. Insister leaves it untouched in that case: a stale marker may survive a failed start, but a managed file is never deleted to clean readiness.
+
+`insister health` reports ready only when the readiness path is a regular file (a symlink to one is followed). Directories and other non-regular filesystem objects are not treated as a readiness marker.
 
 Signals `SIGTERM` and `SIGINT` are handled gracefully in continuous mode. Shutdown cancels queued debounce timers and waits for an in-flight reconciliation (including one that was running when the signal arrived) to finish before exiting.
 
