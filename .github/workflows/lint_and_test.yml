@@ -92,4 +92,4 @@ jobs:
         run: |
           echo "Using image: ${IMAGE_REF}"
           docker pull "${IMAGE_REF}"
-          bash tests/integration/docker_sidecar_test.sh
+          IMAGE="${IMAGE_REF}" bash tests/integration/docker_sidecar_test.sh
