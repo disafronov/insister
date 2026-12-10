@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-IMAGE="${IMAGE:-insister:test}"
+IMAGE="${IMAGE:?IMAGE must be set (e.g. ghcr.io/disafronov/insister:pr-<N>-<sha>)}"
 APP_IMAGE="${APP_IMAGE:-python:3.12-alpine}"
 PREFIX="insister-it-$$"
 SHARED_VOL="${PREFIX}-shared"
