@@ -72,7 +72,8 @@ jobs:
           PR_SHA: ${{ github.event.pull_request.head.sha }}
         run: |
           set -euo pipefail
-          IMAGE_SHA="${REGISTRY}/${IMAGE_NAME}:pr-${PR_NUMBER}-${PR_SHA}"
+          SHORT_SHA="${PR_SHA:0:7}"
+          IMAGE_SHA="${REGISTRY}/${IMAGE_NAME}:pr-${PR_NUMBER}-${SHORT_SHA}"
           echo "Waiting for immutable image: ${IMAGE_SHA}"
           deadline=$((SECONDS + 20 * 60))
           while [ "${SECONDS}" -lt "${deadline}" ]; do
