@@ -19,11 +19,45 @@ from insister.controller import Controller
 LOG = logging.getLogger("insister")
 
 
+_CONTEXT_FIELDS = (
+    "document",
+    "documents",
+    "reason",
+    "path",
+    "error",
+    "attempt",
+    "event_type",
+    "signal",
+    "initialized",
+    "errors",
+    "conflicts",
+    "changed_paths",
+)
+
+
+class _ContextFormatter(logging.Formatter):
+    """Append selected structured ``extra`` fields to each log line.
+
+    The controller logs contextual data via ``extra=``. The default formatter
+    only prints ``message``, so without this the document name, path, and error
+    context never reach the operator.
+    """
+
+    def format(self, record: logging.LogRecord) -> str:
+        message = super().format(record)
+        context = [
+            f"{name}={getattr(record, name)}" for name in _CONTEXT_FIELDS if hasattr(record, name)
+        ]
+        return f"{message} {' '.join(context)}" if context else message
+
+
 def _configure_logging(level: str) -> None:
+    handler = logging.StreamHandler(sys.stderr)
+    handler.setFormatter(_ContextFormatter("%(asctime)s %(levelname)s %(name)s %(message)s"))
     logging.basicConfig(
         level=getattr(logging, level.upper(), logging.INFO),
-        format="%(asctime)s %(levelname)s %(name)s %(message)s",
-        stream=sys.stderr,
+        handlers=[handler],
+        force=True,
     )
 
 
