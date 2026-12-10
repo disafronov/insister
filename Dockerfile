@@ -1,16 +1,26 @@
 # syntax=docker/dockerfile:1
 
-# Keep the builder and runtime on the same Python minor version. The builder
-# installs the project into a venv that is copied into the runtime stage; a
-# venv created by a different minor version is not importable (its packages
-# live under lib/pythonX.Y/site-packages).
-ARG PYTHON_VERSION=3.13
+# Both stages intentionally use the same pinned Python image. The builder
+# installs the project into a venv that is copied into the runtime stage; a venv
+# created by a different Python minor is not importable (its packages live under
+# lib/pythonX.Y/site-packages). Repeating the same literal image in both FROM
+# lines also lets Dependabot keep the two stages in sync.
+#
+# The tag pins the minimum supported Python (see requires-python and the test
+# matrix). Keep it at full minor.patch precision: Dependabot does not raise
+# patch updates for the rolling `3.12-slim-bookworm` tag.
+FROM python:3.12.16-slim-bookworm AS builder
 
-FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-bookworm-slim AS builder
+# uv is a static binary. Copy it from the official image instead of using that
+# image as the builder base, so the Python base stays identical across stages.
+# Dependabot does not parse COPY --from, so bump this version by hand and keep
+# it compatible with the uv_build requirement in pyproject.toml.
+COPY --from=ghcr.io/astral-sh/uv:0.13.13 /uv /uvx /bin/
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
-    UV_NO_DEV=1
+    UV_NO_DEV=1 \
+    UV_PYTHON_DOWNLOADS=0
 
 WORKDIR /app
 
@@ -26,7 +36,7 @@ COPY src /app/src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable
 
-FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
+FROM python:3.12.16-slim-bookworm AS runtime
 
 ARG VERSION=0.0.0-dev
 ARG REVISION=unknown

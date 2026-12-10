@@ -17,6 +17,14 @@ updates:
       interval: "daily"
     labels:
       - "dependencies"
+    ignore:
+      # The project supports multiple Python minors (>=3.12). Moving the base
+      # image across minors is a deliberate, tested change, not an automatic
+      # update; Dependabot should only keep the 3.12 patch level current.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
 
   - package-ecosystem: "uv"
     directory: "/"
