@@ -30,7 +30,7 @@ result = reconcile(base, projection, MergePolicy())
 # {'service': {'port': 8080, 'debug': True}, 'tags': ['prod', 'local']}
 ```
 
-Public API: `reconcile(base, projection, policy=None)`, `MergePolicy(overrides={...})`, `__version__`.
+Public API: `reconcile(base, projection, policy=None)`, `MergePolicy(overrides={...}, merge_keys={...})`, `__version__`.
 
 ## Architectural model
 
@@ -101,7 +101,29 @@ Objects and arrays support both strategies. Scalars support only `replace`.
 - Append missing mandatory elements in Base order.
 - Do not introduce additional duplicates during reconciliation.
 
-Array membership uses structural equality. Booleans are not treated as numeric values (`true` is not `1`).
+Array membership uses structural equality by default. Booleans are not treated as numeric values (`true` is not `1`).
+
+**Arrays of objects with an identity field**
+
+For arrays of objects, structural equality is usually the wrong identity: updating a managed element (for example, changing a server's port) would otherwise append a duplicate instead of updating the existing element. Declare the identity field with `merge_keys`:
+
+```python
+policy = MergePolicy(merge_keys={"/servers": "id"})
+base = {"servers": [{"id": 1, "port": 80}]}
+projection = {"servers": [{"id": 1, "port": 9999}, {"id": 2, "port": 8080}]}
+reconcile(base, projection, policy)
+# {'servers': [{'id': 1, 'port': 80}, {'id': 2, 'port': 8080}]}
+```
+
+With a merge key:
+
+- Managed elements are matched to the first Projection element with the same key value and merged recursively in place (managed fields win).
+- Unmatched Projection elements are preserved in place.
+- Unmatched managed elements are appended in Base order.
+- Duplicate Projection elements are preserved; only the first match is updated.
+- Projection elements without the key are left untouched.
+
+`merge_keys` is validated strictly against Base: the path must reference an array, every element must be an object, and every element must contain the key as a scalar. A `merge_keys` path covered by a `replace` override is rejected as contradictory.
 
 ### Replace
 
@@ -154,6 +176,8 @@ documents:
       overrides:
         /mcp/servers: replace
         /agents/entries/socrates/tools/allow: replace
+      merge_keys:
+        /providers: id
 
 watch:
   debounce_ms: 100
@@ -176,6 +200,7 @@ Document entry:
 - `projection` (path, required): application-facing Projection document.
 - `policy` (optional):
   - `overrides` (mapping): JSON Pointer path -> `union` or `replace`.
+  - `merge_keys` (mapping): JSON Pointer path to an array -> identity field name used to match array elements (for example `{"/servers": "id"}`).
 
 Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~`, `~1` for `/`).
 
