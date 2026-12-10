@@ -1,6 +1,12 @@
 # syntax=docker/dockerfile:1
 
-FROM ghcr.io/astral-sh/uv:python3.12-bookworm-slim AS builder
+# Keep the builder and runtime on the same Python minor version. The builder
+# installs the project into a venv that is copied into the runtime stage; a
+# venv created by a different minor version is not importable (its packages
+# live under lib/pythonX.Y/site-packages).
+ARG PYTHON_VERSION=3.13
+
+FROM ghcr.io/astral-sh/uv:python${PYTHON_VERSION}-bookworm-slim AS builder
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -20,7 +26,7 @@ COPY src /app/src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-editable
 
-FROM python:3.12-slim-bookworm AS runtime
+FROM python:${PYTHON_VERSION}-slim-bookworm AS runtime
 
 ARG VERSION=0.0.0-dev
 ARG REVISION=unknown
