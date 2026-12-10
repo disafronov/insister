@@ -334,3 +334,61 @@ documents:
     config = load_config(cfg)
     assert config.documents[0].projection == tmp_path / "missing" / "out.json"
     assert config.documents[1].projection == tmp_path / "missing" / "other.json"
+
+
+def test_load_merge_keys_policy(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: /config/base.yaml
+    projection: /shared/app.yaml
+    policy:
+      merge_keys:
+        /servers: id
+""",
+    )
+
+    config = load_config(cfg)
+
+    assert config.documents[0].policy.merge_keys == {"/servers": "id"}
+
+
+def test_policy_unknown_key_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: /config/base.yaml
+    projection: /shared/app.yaml
+    policy:
+      merge_key:
+        /servers: id
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"(?i)unknown|unexpected"):
+        load_config(cfg)
+
+
+def test_merge_keys_non_string_rejected(tmp_path: Path) -> None:
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: /config/base.yaml
+    projection: /shared/app.yaml
+    policy:
+      merge_keys:
+        /servers: 42
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"non-empty string|string"):
+        load_config(cfg)

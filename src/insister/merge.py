@@ -25,9 +25,16 @@ JsonValue = Any
 
 @dataclass(frozen=True)
 class MergePolicy:
-    """Policy controlling merge strategy selection."""
+    """Policy controlling merge strategy selection.
+
+    ``overrides`` selects ``union``/``replace`` per JSON Pointer path.
+    ``merge_keys`` selects identity-based array merging: the pointer must
+    address an array of objects, and the value names the field used to match
+    managed elements to existing ones (for example ``{"/servers": "id"}``).
+    """
 
     overrides: dict[str, StrategyName] = field(default_factory=dict)
+    merge_keys: dict[str, str] = field(default_factory=dict)
 
     def normalized_overrides(self) -> dict[tuple[str, ...], StrategyName]:
         """Return validated overrides keyed by JSON Pointer tokens."""
@@ -57,6 +64,29 @@ class MergePolicy:
                         f"replace override {parent_s!r}"
                     )
         return normalized
+
+    def normalized_merge_keys(self) -> dict[tuple[str, ...], str]:
+        """Return validated merge keys keyed by JSON Pointer tokens."""
+        normalized: dict[tuple[str, ...], str] = {}
+        for raw_path, key in self.merge_keys.items():
+            tokens = parse_json_pointer(raw_path)
+            if not isinstance(key, str) or not key:
+                raise ValueError(
+                    f"Invalid merge key {key!r} for path {raw_path!r}: must be a non-empty string"
+                )
+            if tokens in normalized:
+                raise ValueError(f"Duplicate merge_keys entry for JSON Pointer {raw_path!r}")
+            normalized[tokens] = key
+        return normalized
+
+    def validated(
+        self,
+    ) -> tuple[dict[tuple[str, ...], StrategyName], dict[tuple[str, ...], str]]:
+        """Return normalized overrides and merge keys after cross-validation."""
+        overrides = self.normalized_overrides()
+        merge_keys = self.normalized_merge_keys()
+        _validate_policy_consistency(overrides, merge_keys)
+        return overrides, merge_keys
 
 
 def _is_bool(value: object) -> bool:
@@ -134,6 +164,39 @@ def _array_union(base_list: list[JsonValue], projection_list: list[JsonValue]) -
     return merged
 
 
+def _array_merge_by_key(
+    config: Merger,
+    path: list[object],
+    projection_list: list[JsonValue],
+    managed_list: list[JsonValue],
+    key: str,
+) -> list[JsonValue]:
+    """Union arrays of objects, matching managed elements by an identity key.
+
+    Managed elements are matched to the first projection element carrying the
+    same key value and merged recursively (managed fields win). Unmatched
+    projection elements are preserved in place. Unmatched managed elements are
+    appended in managed order. Duplicate projection elements are preserved.
+    """
+    merged = list(projection_list)
+    positions: dict[tuple[object, ...], int] = {}
+    for index, item in enumerate(merged):
+        if isinstance(item, dict) and key in item and _is_scalar(item[key]):
+            positions.setdefault(_freeze(item[key]), index)
+
+    for managed in managed_list:
+        identity = _freeze(managed[key])
+        target = positions.get(identity)
+        if target is None:
+            positions[identity] = len(merged)
+            merged.append(copy.deepcopy(managed))
+        else:
+            merged[target] = config.value_strategy(
+                [*path, target], merged[target], copy.deepcopy(managed)
+            )
+    return merged
+
+
 def _strategy_for_path(
     overrides: dict[tuple[str, ...], StrategyName],
     path: tuple[str, ...],
@@ -189,8 +252,59 @@ def _validate_overrides_against_base(
         _strategy_for_path(overrides, path, value)
 
 
-def _make_merger(overrides: dict[tuple[str, ...], StrategyName]) -> Merger:
-    """Create a deepmerge Merger with path-aware strategies."""
+def _validate_policy_consistency(
+    overrides: dict[tuple[str, ...], StrategyName],
+    merge_keys: dict[tuple[str, ...], str],
+) -> None:
+    """Reject merge_keys that can never take effect because of a replace override."""
+    for path in merge_keys:
+        for parent, strategy in overrides.items():
+            if strategy == "replace" and is_prefix(parent, path):
+                raise ValueError(
+                    f"Contradictory merge_keys entry at "
+                    f"{pointer_tokens_to_string(path)!r}: it is covered by "
+                    f"replace override {pointer_tokens_to_string(parent)!r}"
+                )
+
+
+def _validate_merge_keys_against_base(
+    merge_keys: dict[tuple[str, ...], str], base: JsonValue
+) -> None:
+    """Validate that every merge_keys target is a Base array of keyed objects."""
+    for path, key in merge_keys.items():
+        pointer = pointer_tokens_to_string(path)
+        found, value = _lookup_base_path(base, path)
+        if not found:
+            raise ValueError(f"merge_keys path {pointer!r} is not present in Base")
+        if not isinstance(value, list):
+            raise ValueError(f"merge_keys path {pointer!r} must reference an array in Base")
+        for index, item in enumerate(value):
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"merge_keys path {pointer!r}: Base array element {index} is not an object"
+                )
+            if key not in item:
+                raise ValueError(
+                    f"merge_keys path {pointer!r}: Base array element {index} has no {key!r} key"
+                )
+            if not _is_scalar(item[key]):
+                raise ValueError(
+                    f"merge_keys path {pointer!r}: Base array element {index} key "
+                    f"{key!r} must be a scalar"
+                )
+
+
+def _make_merger(
+    overrides: dict[tuple[str, ...], StrategyName],
+    merge_keys: dict[tuple[str, ...], str],
+) -> Merger:
+    """Create a deepmerge Merger with path-aware strategies.
+
+    deepmerge terminology: ``base`` is the existing Projection value and ``nxt``
+    is the managed Base value (the overlay that wins). ``path`` is threaded
+    through nested dictionaries, which lets both ``overrides`` and ``merge_keys``
+    resolve their JSON Pointer target.
+    """
 
     def merge_dict(
         config: Merger, path: list[object], base: dict[str, JsonValue], nxt: dict[str, JsonValue]
@@ -221,8 +335,11 @@ def _make_merger(overrides: dict[tuple[str, ...], StrategyName]) -> Merger:
         strategy = _strategy_for_path(overrides, pointer, nxt)
         if strategy == "replace":
             return copy.deepcopy(nxt)
+        merge_key = merge_keys.get(pointer)
+        if merge_key is not None:
+            return _array_merge_by_key(config, path, base, nxt, merge_key)
         # Union: keep projection elements, append missing mandatory base elements.
-        # No recursion into array elements: arrays have no identity/merge-key contract.
+        # Without a merge key, arrays have no identity contract and are not recursed into.
         return _array_union(nxt, base)
 
     def override_value(
@@ -312,11 +429,12 @@ def reconcile(
     The returned document is a new object and input documents are not mutated.
     """
     policy = policy or MergePolicy()
-    overrides = policy.normalized_overrides()
+    overrides, merge_keys = policy.validated()
 
     _validate_document(base, name="Base")
     _validate_document(projection, name="Projection")
     _validate_overrides_against_base(overrides, base)
+    _validate_merge_keys_against_base(merge_keys, base)
 
     # Work on copies so deepmerge or our strategies never mutate caller-owned inputs.
     base_copy = copy.deepcopy(base)
@@ -331,7 +449,7 @@ def reconcile(
             "Invalid strategy 'union' for scalar root value; scalars support only 'replace'"
         )
 
-    merger = _make_merger(overrides)
+    merger = _make_merger(overrides, merge_keys)
 
     # For top-level scalar/base type conflict cases, enforce Base precedence directly.
     # (Merger also would via type_conflict override, but this keeps semantics explicit.)

@@ -106,7 +106,7 @@ def _parse_policy(value: Any, *, context: str) -> MergePolicy:
     if value is None:
         return MergePolicy()
     mapping = _expect_mapping(value, context=context)
-    _reject_unknown_keys(mapping, allowed={"overrides"}, context=context)
+    _reject_unknown_keys(mapping, allowed={"overrides", "merge_keys"}, context=context)
     overrides_raw = mapping.get("overrides", {})
     overrides_mapping = _expect_mapping(overrides_raw, context=f"{context}.overrides")
 
@@ -126,13 +126,31 @@ def _parse_policy(value: Any, *, context: str) -> MergePolicy:
             )
         overrides[raw_path] = strategy
 
-    # Validate contradictions/unreachable overrides using MergePolicy normalization.
+    merge_keys_raw = mapping.get("merge_keys", {})
+    merge_keys_mapping = _expect_mapping(merge_keys_raw, context=f"{context}.merge_keys")
+
+    merge_keys: dict[str, str] = {}
+    for raw_path, key in merge_keys_mapping.items():
+        if not isinstance(key, str) or not key:
+            raise ConfigError(
+                f"Merge key for {raw_path!r} in {context}.merge_keys must be a non-empty string"
+            )
+        try:
+            parse_json_pointer(raw_path)
+        except ValueError as exc:
+            raise ConfigError(
+                f"Invalid JSON Pointer in {context}.merge_keys: {raw_path!r}"
+            ) from exc
+        merge_keys[raw_path] = key
+
+    policy = MergePolicy(overrides=overrides, merge_keys=merge_keys)
     try:
-        MergePolicy(overrides=overrides).normalized_overrides()
+        # Validate strategy names, paths, and override/merge_keys contradictions.
+        policy.validated()
     except ValueError as exc:
         raise ConfigError(str(exc)) from exc
 
-    return MergePolicy(overrides=overrides)
+    return policy
 
 
 def _parse_document(value: Any, *, index: int) -> DocumentConfig:

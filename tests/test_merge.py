@@ -407,3 +407,118 @@ def test_array_union_structural_equal_nested_object_not_duplicated() -> None:
     result = reconcile(base, projection)
 
     assert result == {"items": [{"m": {"x": True}, "k": [1, 2]}]}
+
+
+def test_merge_key_updates_matched_element_in_place() -> None:
+    """merge_keys matches array elements by identity and updates them in place."""
+    base = {"servers": [{"id": 1, "port": 80, "tls": False}]}
+    projection = {
+        "servers": [
+            {"id": 1, "port": 9999, "note": "user-added"},
+            {"id": 2, "port": 8080},
+        ]
+    }
+    policy = MergePolicy(merge_keys={"/servers": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "servers": [
+            {"id": 1, "port": 80, "tls": False, "note": "user-added"},
+            {"id": 2, "port": 8080},
+        ]
+    }
+
+
+def test_merge_key_does_not_duplicate_updated_element() -> None:
+    """The motivating bug: updating a managed element must not append a duplicate."""
+    base = {"servers": [{"id": 1, "port": 80}]}
+    projection = {"servers": [{"id": 1, "port": 9999}]}
+    policy = MergePolicy(merge_keys={"/servers": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"servers": [{"id": 1, "port": 80}]}
+
+
+def test_merge_key_appends_missing_and_preserves_order() -> None:
+    """Unmatched managed elements are appended; projection order is preserved."""
+    base = {"servers": [{"id": 1, "name": "a"}, {"id": 3, "name": "c"}]}
+    projection = {"servers": [{"id": 3, "name": "c-user"}, {"id": 2, "name": "b"}]}
+    policy = MergePolicy(merge_keys={"/servers": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "servers": [
+            {"id": 3, "name": "c"},
+            {"id": 2, "name": "b"},
+            {"id": 1, "name": "a"},
+        ]
+    }
+
+
+def test_merge_key_preserves_elements_without_key() -> None:
+    """Projection elements lacking the identity key are left untouched."""
+    base = {"servers": [{"id": 1, "port": 80}]}
+    projection = {"servers": [{"name": "legacy"}, {"id": 1, "port": 9999}]}
+    policy = MergePolicy(merge_keys={"/servers": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"servers": [{"name": "legacy"}, {"id": 1, "port": 80}]}
+
+
+def test_merge_key_duplicate_projection_identities_preserved() -> None:
+    """Duplicate keyed projection elements are preserved; the first is updated."""
+    base = {"servers": [{"id": 1, "port": 80}]}
+    projection = {"servers": [{"id": 1, "port": 1}, {"id": 1, "port": 2}]}
+    policy = MergePolicy(merge_keys={"/servers": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"servers": [{"id": 1, "port": 80}, {"id": 1, "port": 2}]}
+
+
+def test_merge_key_nested_pointer() -> None:
+    """merge_keys resolves nested JSON Pointer paths."""
+    base = {"app": {"servers": [{"name": "a", "port": 80}]}}
+    projection = {"app": {"servers": [{"name": "a", "port": 1}]}}
+    policy = MergePolicy(merge_keys={"/app/servers": "name"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"app": {"servers": [{"name": "a", "port": 80}]}}
+
+
+@pytest.mark.parametrize(
+    ("base", "path", "key", "match"),
+    [
+        ({"other": []}, "/servers", "id", "not present"),
+        ({"servers": {}}, "/servers", "id", "must reference an array"),
+        ({"servers": [1]}, "/servers", "id", "not an object"),
+        ({"servers": [{"name": "a"}]}, "/servers", "id", "has no 'id' key"),
+        ({"servers": [{"id": [1]}]}, "/servers", "id", "must be a scalar"),
+    ],
+)
+def test_merge_key_validation_rejects_invalid_base(
+    base: dict[str, object], path: str, key: str, match: str
+) -> None:
+    """Invalid merge_keys targets are rejected against the Base document."""
+    with pytest.raises(ValueError, match=match):
+        reconcile(base, {}, MergePolicy(merge_keys={path: key}))
+
+
+def test_merge_key_under_replace_override_rejected() -> None:
+    """A merge_keys target covered by a replace override can never run."""
+    policy = MergePolicy(
+        overrides={"/servers": "replace"},
+        merge_keys={"/servers/detail": "id"},
+    )
+    with pytest.raises(ValueError, match="replace override"):
+        reconcile({"servers": {}}, {}, policy)
+
+
+def test_merge_key_rejects_empty_key() -> None:
+    with pytest.raises(ValueError, match="non-empty"):
+        MergePolicy(merge_keys={"/servers": ""}).normalized_merge_keys()
