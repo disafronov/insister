@@ -82,23 +82,16 @@ class MergePolicy:
                 raise ValueError(f"Duplicate override for JSON Pointer {raw_path!r}")
             normalized[tokens] = strategy
 
-        # Reject contradictory/unreachable nested overrides under a replaced parent.
-        # Only a strict pattern prefix guarantees unreachability: at equal length the
-        # more specific override wins, so the nested one stays reachable.
-        for parent, strategy in normalized.items():
-            if strategy != "replace":
+        # Reject overrides that can never take effect. Reachability accounts for
+        # more specific exceptions, so a union override under a wildcard replace
+        # parent stays valid.
+        for child in normalized:
+            if _is_reachable(normalized, child, competes_at_target=True):
                 continue
-            for child in normalized:
-                if child == parent or len(parent) >= len(child):
-                    continue
-                if not _pattern_covers(parent, child):
-                    continue
-                parent_s = pointer_tokens_to_string(parent)
-                child_s = pointer_tokens_to_string(child)
-                raise ValueError(
-                    f"Contradictory or unreachable override: {child_s!r} is nested under "
-                    f"replace override {parent_s!r}"
-                )
+            child_s = pointer_tokens_to_string(child)
+            raise ValueError(
+                f"Contradictory or unreachable override: {child_s!r} is always shadowed"
+            )
         return normalized
 
     def normalized_merge_keys(self) -> dict[tuple[str, ...], tuple[str, ...]]:
@@ -203,15 +196,77 @@ def _patterns_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     return all(a in (b, "*") or b == "*" for a, b in zip(left, right, strict=True))
 
 
-def _pattern_covers(prefix: tuple[str, ...], path: tuple[str, ...]) -> bool:
-    """Return True when every path matched by ``path`` is nested under ``prefix``.
+_WITNESS_TOKEN = "\u0000witness"
+_MAX_REACHABILITY_CANDIDATES = 4096
 
-    A wildcard in ``prefix`` covers any token. A wildcard in ``path`` is not
-    covered by a literal prefix token because it may match outside it.
+
+def _candidate_paths(
+    target: tuple[str, ...], overrides: Mapping[tuple[str, ...], StrategyName]
+) -> list[tuple[str, ...]] | None:
+    """Instantiate a pattern's wildcards with representative concrete tokens.
+
+    Tokens that appear literally in override patterns are enumerated; every
+    other token behaves identically for pattern matching, so one witness
+    represents them. Returns None when there are too many combinations.
     """
-    if len(prefix) > len(path):
-        return False
-    return all(pre in ("*", token) for pre, token in zip(prefix, path, strict=False))
+    choices: list[list[str]] = []
+    total = 1
+    for position, token in enumerate(target):
+        if token != "*":
+            choices.append([token])
+            continue
+        options = {_WITNESS_TOKEN}
+        for pattern in overrides:
+            if position < len(pattern) and pattern[position] != "*":
+                options.add(pattern[position])
+        choices.append(sorted(options))
+        total *= len(options)
+    if total > _MAX_REACHABILITY_CANDIDATES:
+        return None
+    paths: list[tuple[str, ...]] = [()]
+    for option_list in choices:
+        paths = [(*path, option) for path in paths for option in option_list]
+    return paths
+
+
+def _is_reachable(
+    overrides: Mapping[tuple[str, ...], StrategyName],
+    target: tuple[str, ...],
+    *,
+    competes_at_target: bool,
+) -> bool:
+    """Return True when some concrete path matching ``target`` can execute it.
+
+    A rule is unreachable when every candidate path is blocked by a ``replace``
+    strategy at a strict prefix, or at the target itself for merge keys.
+    Overrides additionally compete by specificity at the target.
+    """
+    candidates = _candidate_paths(target, overrides)
+    if candidates is None:
+        return True  # cannot prove unreachability; stay permissive
+    own = _literal_count(target)
+    for concrete in candidates:
+        blocked = False
+        depths = range(1, len(concrete) + (0 if competes_at_target else 1))
+        for depth in depths:
+            if _lookup_policy(overrides, concrete[:depth]) == "replace":
+                blocked = True
+                break
+        if blocked:
+            continue
+        if competes_at_target:
+            best = max(
+                (
+                    _literal_count(pattern)
+                    for pattern in overrides
+                    if _pattern_matches(pattern, concrete)
+                ),
+                default=-1,
+            )
+            if own < best:
+                continue
+        return True
+    return False
 
 
 def _lookup_policy[ValueT](
@@ -372,12 +427,16 @@ def _lookup_base_path(base: JsonValue, path: tuple[str, ...]) -> tuple[bool, Jso
 
 
 def _array_index(token: str) -> int | None:
-    """Parse an RFC 6901 array index token, or return None when it is not one."""
-    if token == "0":
-        return 0
-    if token.isdigit() and not token.startswith("0"):
-        return int(token)
-    return None
+    """Parse a canonical RFC 6901 array index token.
+
+    RFC 6901 array indices are ASCII decimal digits without leading zeroes
+    (except ``0``). Non-ASCII digits are valid mapping keys, not indices.
+    """
+    if not token or any(char not in "0123456789" for char in token):
+        return None
+    if len(token) > 1 and token.startswith("0"):
+        return None
+    return int(token)
 
 
 def _resolve_base_paths(
@@ -476,19 +535,19 @@ def _validate_policy_consistency(
     overrides: dict[tuple[str, ...], StrategyName],
     merge_keys: dict[tuple[str, ...], tuple[str, ...]],
 ) -> None:
-    """Reject merge_keys that can never take effect because of a replace override."""
+    """Reject merge_keys that can never take effect.
+
+    A merge key is rejected only when every path it could address is governed
+    by a replace strategy. Partially shadowed merge keys remain valid; they are
+    validated and applied only at reachable paths.
+    """
     for path in merge_keys:
-        for parent, strategy in overrides.items():
-            if strategy != "replace":
-                continue
-            if parent != path and len(parent) >= len(path):
-                continue
-            if _pattern_covers(parent, path):
-                raise ValueError(
-                    f"Contradictory merge_keys entry at "
-                    f"{pointer_tokens_to_string(path)!r}: it is covered by "
-                    f"replace override {pointer_tokens_to_string(parent)!r}"
-                )
+        if _is_reachable(overrides, path, competes_at_target=False):
+            continue
+        raise ValueError(
+            f"Contradictory merge_keys entry at {pointer_tokens_to_string(path)!r}: "
+            "every matching path is covered by a replace override"
+        )
 
 
 def _base_element_identity(
