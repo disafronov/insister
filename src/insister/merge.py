@@ -303,6 +303,9 @@ def _array_merge_by_key(
     same identity and merged recursively (managed fields win). Unmatched
     projection elements are preserved in place. Unmatched managed elements are
     appended in managed order. Duplicate projection elements are preserved.
+
+    Recursive policy paths use the managed element's Base index, so index-based
+    policy addresses Base positions regardless of Projection order.
     """
     merged = list(projection_list)
     positions: dict[tuple[object, ...], int] = {}
@@ -311,7 +314,7 @@ def _array_merge_by_key(
         if identity is not None:
             positions.setdefault(identity, index)
 
-    for managed in managed_list:
+    for managed_index, managed in enumerate(managed_list):
         identity = _element_identity(managed, spec)
         if identity is None:  # pragma: no cover - Base is validated before merging
             merged.append(copy.deepcopy(managed))
@@ -322,7 +325,7 @@ def _array_merge_by_key(
             merged.append(copy.deepcopy(managed))
         else:
             merged[target] = config.value_strategy(
-                [*path, target], merged[target], copy.deepcopy(managed)
+                [*path, managed_index], merged[target], copy.deepcopy(managed)
             )
     return merged
 
@@ -368,14 +371,23 @@ def _lookup_base_path(base: JsonValue, path: tuple[str, ...]) -> tuple[bool, Jso
     return True, current
 
 
+def _array_index(token: str) -> int | None:
+    """Parse an RFC 6901 array index token, or return None when it is not one."""
+    if token == "0":
+        return 0
+    if token.isdigit() and not token.startswith("0"):
+        return int(token)
+    return None
+
+
 def _resolve_base_paths(
     base: JsonValue, pattern: tuple[str, ...]
 ) -> list[tuple[tuple[str, ...], JsonValue]]:
     """Expand a policy pattern against Base into concrete (path, value) matches.
 
     ``*`` expands to every mapping key or array index at that position.
-    Explicit numeric tokens do not descend into arrays, matching
-    :func:`_lookup_base_path` semantics.
+    Explicit numeric tokens descend into arrays by Base index, so policy paths
+    and their validation share one index contract.
     """
     matches: list[tuple[tuple[str, ...], JsonValue]] = [((), base)]
     for token in pattern:
@@ -390,6 +402,10 @@ def _resolve_base_paths(
                         next_matches.append(((*path, str(index)), child))
             elif isinstance(value, dict) and token in value:
                 next_matches.append(((*path, token), value[token]))
+            elif isinstance(value, list):
+                position = _array_index(token)
+                if position is not None and position < len(value):
+                    next_matches.append(((*path, token), value[position]))
         matches = next_matches
         if not matches:
             break
@@ -403,8 +419,48 @@ def _literal_prefix_present(base: JsonValue, pattern: tuple[str, ...]) -> bool:
         if token == "*":
             break
         prefix.append(token)
-    found, _ = _lookup_base_path(base, tuple(prefix))
-    return found
+    return bool(_resolve_base_paths(base, tuple(prefix)))
+
+
+def _expand_token(value: JsonValue, token: str) -> tuple[list[JsonValue], bool]:
+    """Expand one pattern token over a value.
+
+    Returns the child values and whether a wildcard hit an empty container.
+    """
+    if token == "*":
+        if isinstance(value, dict):
+            return list(value.values()), not value
+        if isinstance(value, list):
+            return list(value), not value
+        return [], False
+    if isinstance(value, dict) and token in value:
+        return [value[token]], False
+    if isinstance(value, list):
+        index = _array_index(token)
+        if index is not None and index < len(value):
+            return [value[index]], False
+    return [], False
+
+
+def _wildcard_expansion_is_vacuous(base: JsonValue, pattern: tuple[str, ...]) -> bool:
+    """Return True when a pattern matched nothing only due to an empty container.
+
+    Distinguishes a legitimate empty-container expansion (nothing to validate
+    yet) from a path that cannot match anything, such as a typo or a scalar
+    prefix. Only meaningful when the pattern has no matches.
+    """
+    frontier: list[JsonValue] = [base]
+    for token in pattern:
+        next_frontier: list[JsonValue] = []
+        vacuous = False
+        for value in frontier:
+            children, empty = _expand_token(value, token)
+            next_frontier.extend(children)
+            vacuous = vacuous or empty
+        if not next_frontier:
+            return vacuous
+        frontier = next_frontier
+    return False
 
 
 def _validate_overrides_against_base(
@@ -464,34 +520,59 @@ def _base_element_identity(
     return tuple(identity)
 
 
-def _validate_merge_keys_against_base(
-    merge_keys: dict[tuple[str, ...], tuple[str, ...]], base: JsonValue
+def _validate_merge_key_target(
+    concrete: tuple[str, ...], value: JsonValue, spec: tuple[str, ...]
 ) -> None:
-    """Validate that every merge_keys target is a Base array of keyed objects."""
-    for pattern, spec in merge_keys.items():
+    """Validate one Base array against the effective identity spec."""
+    concrete_pointer = pointer_tokens_to_string(concrete)
+    if not isinstance(value, list):
+        raise ValueError(f"merge_keys path {concrete_pointer!r} must reference an array in Base")
+    identities: set[tuple[object, ...]] = set()
+    for index, item in enumerate(value):
+        frozen = _base_element_identity(item, spec, pointer=concrete_pointer, index=index)
+        if frozen in identities:
+            raise ValueError(
+                f"merge_keys path {concrete_pointer!r}: duplicate identity in "
+                f"Base array element {index}"
+            )
+        identities.add(frozen)
+
+
+def _validate_merge_keys_against_base(
+    merge_keys: dict[tuple[str, ...], tuple[str, ...]],
+    overrides: dict[tuple[str, ...], StrategyName],
+    base: JsonValue,
+) -> None:
+    """Validate effective merge keys against Base.
+
+    Each concrete Base path is validated once with the merge key that runtime
+    resolution would select (the most specific pattern). Paths governed by a
+    more specific ``replace`` override are skipped because the merge key cannot
+    run there. A wildcard pattern may legitimately match nothing when an
+    expanded container is empty; otherwise it is an error.
+    """
+    resolved: dict[tuple[str, ...], JsonValue] = {
+        concrete: value
+        for pattern in merge_keys
+        for concrete, value in _resolve_base_paths(base, pattern)
+    }
+    for concrete, value in resolved.items():
+        if _lookup_policy(overrides, concrete) == "replace":
+            continue
+        spec = _lookup_policy(merge_keys, concrete)
+        if spec is None:  # pragma: no cover - the path came from a merge_keys pattern
+            continue
+        _validate_merge_key_target(concrete, value, spec)
+
+    for pattern in merge_keys:
+        if _resolve_base_paths(base, pattern):
+            continue
         pointer = pointer_tokens_to_string(pattern)
-        matches = _resolve_base_paths(base, pattern)
-        if not matches:
-            # An empty container is a valid Base for a nested wildcard path:
-            # the prefix exists, there is simply nothing to validate yet.
-            if _literal_prefix_present(base, pattern):
-                continue
+        if not _literal_prefix_present(base, pattern):
             raise ValueError(f"merge_keys path {pointer!r} is not present in Base")
-        for concrete, value in matches:
-            concrete_pointer = pointer_tokens_to_string(concrete)
-            if not isinstance(value, list):
-                raise ValueError(
-                    f"merge_keys path {concrete_pointer!r} must reference an array in Base"
-                )
-            identities: set[tuple[object, ...]] = set()
-            for index, item in enumerate(value):
-                frozen = _base_element_identity(item, spec, pointer=concrete_pointer, index=index)
-                if frozen in identities:
-                    raise ValueError(
-                        f"merge_keys path {concrete_pointer!r}: duplicate identity in "
-                        f"Base array element {index}"
-                    )
-                identities.add(frozen)
+        if _wildcard_expansion_is_vacuous(base, pattern):
+            continue
+        raise ValueError(f"merge_keys path {pointer!r} does not match any element in Base")
 
 
 def _make_merger(
@@ -634,7 +715,7 @@ def reconcile(
     _validate_document(base, name="Base")
     _validate_document(projection, name="Projection")
     _validate_overrides_against_base(overrides, base)
-    _validate_merge_keys_against_base(merge_keys, base)
+    _validate_merge_keys_against_base(merge_keys, overrides, base)
 
     # Work on copies so deepmerge or our strategies never mutate caller-owned inputs.
     base_copy = copy.deepcopy(base)

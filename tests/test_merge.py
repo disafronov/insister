@@ -735,3 +735,119 @@ def test_merge_key_under_wildcard_replace_rejected() -> None:
 
     with pytest.raises(ValueError, match="replace override"):
         policy.validated()
+
+
+def test_numeric_policy_path_refers_to_base_position_with_reordered_projection() -> None:
+    """Exact index paths address Base positions, independent of Projection order."""
+    base = {"servers": [{"id": 1, "tags": ["a"]}, {"id": 2, "tags": ["b"]}]}
+    projection = {
+        "servers": [
+            {"id": 99, "tags": ["unmanaged"]},
+            {"id": 2, "tags": ["y"]},
+            {"id": 1, "tags": ["x"]},
+        ]
+    }
+    policy = MergePolicy(
+        merge_keys={"/servers": "id"},
+        overrides={"/servers/*/tags": "replace", "/servers/0/tags": "union"},
+    )
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "servers": [
+            {"id": 99, "tags": ["unmanaged"]},
+            {"id": 2, "tags": ["b"]},
+            {"id": 1, "tags": ["x", "a"]},
+        ]
+    }
+
+
+def test_numeric_policy_path_is_validated_against_base_array_element() -> None:
+    """Numeric index paths are resolved against Base during validation."""
+    base = {"servers": [{"id": 1, "port": 80}]}
+    policy = MergePolicy(merge_keys={"/servers": "id"}, overrides={"/servers/0/port": "union"})
+
+    with pytest.raises(ValueError, match="scalar"):
+        reconcile(base, {}, policy)
+
+
+def test_shadowed_wildcard_merge_key_is_not_validated() -> None:
+    """Each Base path is validated with the effective (most specific) merge key."""
+    base = {
+        "apps": {
+            "special": {"servers": [{"name": "only-name", "port": 1}]},
+            "web": {"servers": [{"id": 7, "port": 2}]},
+        }
+    }
+    projection = {
+        "apps": {
+            "special": {"servers": [{"name": "only-name", "port": 9}]},
+            "web": {"servers": [{"id": 7, "port": 9}]},
+        }
+    }
+    policy = MergePolicy(merge_keys={"/apps/*/servers": "id", "/apps/special/servers": "name"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == base
+
+
+def test_merge_key_shadowed_by_more_specific_replace_override_not_validated() -> None:
+    """A merge key that cannot run at a Base path is not validated there."""
+    base = {"apps": {"special": {"servers": [{"name": "x"}]}}}
+    policy = MergePolicy(
+        merge_keys={"/apps/*/servers": "id"},
+        overrides={"/apps/special/servers": "replace"},
+    )
+
+    result = reconcile(base, {}, policy)
+
+    assert result == base
+
+
+def test_wildcard_merge_key_with_non_empty_unmatched_prefix_rejected() -> None:
+    """A wildcard path matching nothing in a non-empty Base is rejected."""
+    base = {"servers": [{"id": 1, "disks": [{"dev": "sda"}]}]}
+    policy = MergePolicy(merge_keys={"/servers": "id", "/servers/*/diks": "dev"})
+
+    with pytest.raises(ValueError, match="match"):
+        reconcile(base, {}, policy)
+
+
+def test_wildcard_merge_key_with_scalar_prefix_rejected() -> None:
+    """A wildcard path through a scalar prefix cannot match and is rejected."""
+    policy = MergePolicy(merge_keys={"/servers/*/disks": "dev"})
+
+    with pytest.raises(ValueError, match="match"):
+        reconcile({"servers": 5}, {}, policy)
+
+
+def test_wildcard_merge_key_with_empty_mapping_container_allowed() -> None:
+    """An empty mapping at a wildcard position is a legitimate vacuous expansion."""
+    policy = MergePolicy(merge_keys={"/apps/*/servers": "id"})
+
+    result = reconcile({"apps": {}}, {}, policy)
+
+    assert result == {"apps": {}}
+
+
+def test_wildcard_merge_key_allows_optional_field_in_some_elements() -> None:
+    """Elements without the optional field are skipped; present ones are merged."""
+    base = {"servers": [{"id": 1, "disks": [{"dev": "sda", "size": 10}]}, {"id": 2}]}
+    projection = {
+        "servers": [
+            {"id": 1, "disks": [{"dev": "sda", "size": 99}]},
+            {"id": 2, "note": "no disks"},
+        ]
+    }
+    policy = MergePolicy(merge_keys={"/servers": "id", "/servers/*/disks": "dev"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "servers": [
+            {"id": 1, "disks": [{"dev": "sda", "size": 10}]},
+            {"id": 2, "note": "no disks"},
+        ]
+    }
