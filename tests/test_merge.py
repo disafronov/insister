@@ -851,3 +851,84 @@ def test_wildcard_merge_key_allows_optional_field_in_some_elements() -> None:
             {"id": 2, "note": "no disks"},
         ]
     }
+
+
+def test_more_specific_union_parent_exception_keeps_merge_key_reachable() -> None:
+    """A more specific union exception prevents a false unreachable rejection."""
+    base = {"apps": {"special": {"servers": [{"id": 1, "port": 1}]}}}
+    projection = {"apps": {"special": {"servers": [{"id": 1, "port": 9}]}}}
+    policy = MergePolicy(
+        overrides={"/apps/*": "replace", "/apps/special": "union"},
+        merge_keys={"/apps/special/servers": "id"},
+    )
+
+    result = reconcile(base, projection, policy)
+
+    assert result == base
+
+
+def test_more_specific_union_parent_exception_keeps_nested_override_reachable() -> None:
+    """A more specific union exception prevents a false unreachable rejection."""
+    policy = MergePolicy(
+        overrides={
+            "/apps/*": "replace",
+            "/apps/special": "union",
+            "/apps/special/tools": "replace",
+        }
+    )
+
+    policy.validated()  # must not raise
+
+
+def test_distinct_equal_length_merge_key_shadowed_by_replace_rejected() -> None:
+    """A merge key wholly covered by a distinct replace pattern is rejected."""
+    policy = MergePolicy(
+        overrides={"/apps/*/servers": "replace"},
+        merge_keys={"/apps/special/servers": "id"},
+    )
+
+    with pytest.raises(ValueError, match="replace"):
+        policy.validated()
+
+
+def test_partially_shadowed_merge_key_allowed_with_existing_projection_element() -> None:
+    """A partially shadowed merge key stays valid; replace wins where effective."""
+    base = {"apps": {"special": {"servers": [{"name": "x", "port": 1}]}}}
+    projection = {"apps": {"special": {"servers": [{"name": "x", "port": 9}]}}}
+    policy = MergePolicy(
+        merge_keys={"/apps/*/servers": "id"},
+        overrides={"/apps/special/servers": "replace"},
+    )
+
+    result = reconcile(base, projection, policy)
+
+    assert result == base
+
+
+def test_canonical_array_index_is_resolved_against_base() -> None:
+    """Canonical ASCII index tokens descend into Base arrays during validation."""
+    base = {"arr": [{"v": 1}]}
+    policy = MergePolicy(overrides={"/arr/0/v": "union"})
+
+    with pytest.raises(ValueError, match="scalar"):
+        reconcile(base, {}, policy)
+
+
+@pytest.mark.parametrize("token", ["01", "\u0661", "\u00b2"])
+def test_noncanonical_index_tokens_do_not_address_array_elements(token: str) -> None:
+    """RFC 6901 indices are ASCII without leading zeroes; others are mapping keys only."""
+    base = {"arr": [{"v": 1}, {"v": 2}]}
+    policy = MergePolicy(overrides={f"/arr/{token}/v": "union"})
+
+    result = reconcile(base, {}, policy)
+
+    assert result == base
+
+
+def test_unicode_mapping_key_is_preserved() -> None:
+    """A non-ASCII token is still a valid mapping key."""
+    base = {"arr": {"\u0661": {"v": 1}}}
+    policy = MergePolicy(overrides={"/arr/\u0661/v": "union"})
+
+    with pytest.raises(ValueError, match="scalar"):
+        reconcile(base, {}, policy)

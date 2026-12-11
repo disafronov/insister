@@ -133,7 +133,7 @@ With a merge key:
 - Duplicate Projection elements are preserved; only the first match is updated.
 - Projection elements without the complete identity are left untouched.
 
-`merge_keys` is validated strictly against Base: the path must reference an array, every element must be an object, every identity component must resolve to a scalar, and element identities must be unique within each array. A `merge_keys` path covered by a `replace` override is rejected as contradictory.
+`merge_keys` is validated strictly against Base: the path must reference an array, every element must be an object, every identity component must resolve to a scalar, and element identities must be unique within each array. A merge key that can never run (every matching path is covered by a `replace` strategy) is rejected as contradictory; partially shadowed merge keys are allowed.
 
 ### Wildcard policy paths
 
@@ -148,10 +148,10 @@ policy = MergePolicy(
 
 - `*` matches exactly one token at that position.
 - The most specific matching pattern (the one with the most literal tokens) wins; exact paths are the most specific.
-- Numeric index tokens address **Base positions**. Policy is validated against Base, and identity-matched arrays are merged using the Base element's index, so exact-index rules stay stable when Projection elements are reordered or extra unmanaged elements are present. Prefer `*` where an index is not essential.
+- Numeric index tokens address **Base positions**. Policy is validated against Base, and identity-matched arrays are merged using the Base element's index, so exact-index rules stay stable when Projection elements are reordered or extra unmanaged elements are present. Array index tokens are canonical RFC 6901 tokens: ASCII digits without leading zeroes. Non-ASCII digit strings are mapping keys only. Prefer `*` where an index is not essential.
 - Equally specific overlapping wildcard patterns with different values are rejected as ambiguous.
 - For `overrides`, a pattern that matches nothing in Base is a no-op. For `merge_keys`, a pattern that matches nothing is an error unless the expansion ends in an existing empty container (nothing to validate yet); a pattern whose literal prefix is absent from Base is always an error.
-- Only the effective (most specific) merge key is validated for each Base path. A path governed by a more specific `replace` override is not validated because the merge key cannot run there.
+- A rule is rejected only when it is **wholly unreachable**: every path it could match is governed by a `replace` strategy (at a strict prefix, or at the target itself for merge keys). Partially shadowed rules stay valid and are applied and validated only where reachable; a more specific `union` exception keeps a nested rule reachable. Per Base path only the effective (most specific) merge key is validated, and paths governed by a more specific `replace` override are skipped because the merge key cannot run there.
 - A literal mapping key `*` cannot be addressed by a policy path.
 - An override for a field inside an array element only takes effect when that array is merged by identity (`merge_keys`); otherwise array elements are treated atomically.
 
