@@ -196,8 +196,16 @@ def _patterns_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
     return all(a in (b, "*") or b == "*" for a, b in zip(left, right, strict=True))
 
 
-_WITNESS_TOKEN = "\u0000witness"
+_WITNESS_BASE = "\u0000witness"
 _MAX_REACHABILITY_CANDIDATES = 4096
+
+
+def _representative(literals: set[str]) -> str:
+    """Return a token distinct from every literal at a position."""
+    token = _WITNESS_BASE
+    while token in literals:
+        token += "\u0000"
+    return token
 
 
 def _candidate_paths(
@@ -206,8 +214,9 @@ def _candidate_paths(
     """Instantiate a pattern's wildcards with representative concrete tokens.
 
     Tokens that appear literally in override patterns are enumerated; every
-    other token behaves identically for pattern matching, so one witness
-    represents them. Returns None when there are too many combinations.
+    other token behaves identically for pattern matching, so one representative
+    distinct from those literals stands for them. Returns None when there are
+    too many combinations.
     """
     choices: list[list[str]] = []
     total = 1
@@ -215,11 +224,13 @@ def _candidate_paths(
         if token != "*":
             choices.append([token])
             continue
-        options = {_WITNESS_TOKEN}
-        for pattern in overrides:
-            if position < len(pattern) and pattern[position] != "*":
-                options.add(pattern[position])
-        choices.append(sorted(options))
+        literals = {
+            pattern[position]
+            for pattern in overrides
+            if position < len(pattern) and pattern[position] != "*"
+        }
+        options = sorted(literals | {_representative(literals)})
+        choices.append(options)
         total *= len(options)
     if total > _MAX_REACHABILITY_CANDIDATES:
         return None
@@ -227,6 +238,21 @@ def _candidate_paths(
     for option_list in choices:
         paths = [(*path, option) for path in paths for option in option_list]
     return paths
+
+
+def _replace_covered(
+    overrides: Mapping[tuple[str, ...], StrategyName],
+    path: tuple[str, ...],
+    *,
+    at_target: bool,
+) -> bool:
+    """Return True when a replace strategy blocks ``path``.
+
+    A replace strategy at any strict prefix prevents the walk from reaching the
+    path. A merge key is also blocked by replace at the target itself.
+    """
+    depths = range(len(path) + 1) if at_target else range(len(path))
+    return any(_lookup_policy(overrides, path[:depth]) == "replace" for depth in depths)
 
 
 def _is_reachable(
@@ -238,7 +264,7 @@ def _is_reachable(
     """Return True when some concrete path matching ``target`` can execute it.
 
     A rule is unreachable when every candidate path is blocked by a ``replace``
-    strategy at a strict prefix, or at the target itself for merge keys.
+    strategy at a strict prefix (or at the target itself for merge keys).
     Overrides additionally compete by specificity at the target.
     """
     candidates = _candidate_paths(target, overrides)
@@ -246,13 +272,7 @@ def _is_reachable(
         return True  # cannot prove unreachability; stay permissive
     own = _literal_count(target)
     for concrete in candidates:
-        blocked = False
-        depths = range(1, len(concrete) + (0 if competes_at_target else 1))
-        for depth in depths:
-            if _lookup_policy(overrides, concrete[:depth]) == "replace":
-                blocked = True
-                break
-        if blocked:
+        if _replace_covered(overrides, concrete, at_target=not competes_at_target):
             continue
         if competes_at_target:
             best = max(
@@ -528,6 +548,9 @@ def _validate_overrides_against_base(
     """Validate overrides against Base regardless of Projection contents."""
     for pattern in overrides:
         for concrete, value in _resolve_base_paths(base, pattern):
+            # A replaced ancestor prevents the walk from reaching this path.
+            if _replace_covered(overrides, concrete, at_target=False):
+                continue
             _strategy_for_path(overrides, concrete, value)
 
 
@@ -616,7 +639,7 @@ def _validate_merge_keys_against_base(
         for concrete, value in _resolve_base_paths(base, pattern)
     }
     for concrete, value in resolved.items():
-        if _lookup_policy(overrides, concrete) == "replace":
+        if _replace_covered(overrides, concrete, at_target=True):
             continue
         spec = _lookup_policy(merge_keys, concrete)
         if spec is None:  # pragma: no cover - the path came from a merge_keys pattern
