@@ -932,3 +932,76 @@ def test_unicode_mapping_key_is_preserved() -> None:
 
     with pytest.raises(ValueError, match="scalar"):
         reconcile(base, {}, policy)
+
+
+def test_root_replace_makes_descendant_override_unreachable() -> None:
+    """The empty pointer is a strict prefix and must be checked for replace."""
+    with pytest.raises(ValueError, match="unreachable"):
+        MergePolicy(overrides={"": "replace", "/x": "union"}).validated()
+
+
+def test_root_replace_makes_nested_merge_key_unreachable() -> None:
+    """A root replace blocks every merge key below it."""
+    with pytest.raises(ValueError, match="replace"):
+        MergePolicy(overrides={"": "replace"}, merge_keys={"/x": "id"}).validated()
+
+
+def test_root_replace_makes_root_merge_key_unreachable() -> None:
+    """A merge key at the root is blocked by a root replace override."""
+    with pytest.raises(ValueError, match="replace"):
+        MergePolicy(overrides={"": "replace"}, merge_keys={"": "id"}).validated()
+
+
+def test_root_replace_override_is_itself_reachable() -> None:
+    """The root override itself must not be rejected as unreachable."""
+    MergePolicy(overrides={"": "replace"}).validated()
+
+
+def test_merge_key_not_validated_under_replaced_ancestor() -> None:
+    """A merge key under a replaced ancestor is skipped during Base validation."""
+    base = {
+        "apps": {
+            "special": {"servers": [{"name": "x"}]},
+            "web": {"servers": [{"id": 1}]},
+        }
+    }
+    projection = {
+        "apps": {
+            "special": {"servers": [{"name": "old"}]},
+            "web": {"servers": [{"id": 1, "extra": True}]},
+        }
+    }
+    policy = MergePolicy(
+        overrides={"/apps/special": "replace"},
+        merge_keys={"/apps/*/servers": "id"},
+    )
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "apps": {
+            "special": {"servers": [{"name": "x"}]},
+            "web": {"servers": [{"id": 1, "extra": True}]},
+        }
+    }
+
+
+def test_wildcard_override_not_validated_under_replaced_ancestor() -> None:
+    """A wildcard override under a replaced ancestor is skipped during validation."""
+    base = {"apps": {"special": {"tags": 1}, "web": {"tags": ["ok"]}}}
+    projection = {"apps": {"special": {"tags": 9}, "web": {"tags": ["x"]}}}
+    policy = MergePolicy(overrides={"/apps/special": "replace", "/apps/*/tags": "union"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"apps": {"special": {"tags": 1}, "web": {"tags": ["x", "ok"]}}}
+
+
+def test_witness_token_does_not_collide_with_user_literal() -> None:
+    """A wildcard representative must differ from every literal at its position."""
+    policy = MergePolicy(
+        overrides={"/a/\u0000witness": "replace"},
+        merge_keys={"/a/*": "id"},
+    )
+
+    policy.validated()  # /a/other is reachable; must not raise
