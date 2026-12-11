@@ -392,3 +392,76 @@ documents:
 
     with pytest.raises(ConfigError, match=r"non-empty string|string"):
         load_config(cfg)
+
+
+def test_load_extended_merge_keys_policy(tmp_path: Path) -> None:
+    """Config accepts wildcards, composite identities, and nested identity pointers."""
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: /config/base.yaml
+    projection: /shared/app.yaml
+    policy:
+      overrides:
+        /servers/*/tags: replace
+      merge_keys:
+        /servers: id
+        /servers/*/disks: dev
+        /items: [name, namespace]
+        /objects: /metadata/name
+""",
+    )
+
+    config = load_config(cfg)
+    policy = config.documents[0].policy
+
+    assert policy.overrides == {"/servers/*/tags": "replace"}
+    assert policy.merge_keys == {
+        "/servers": "id",
+        "/servers/*/disks": "dev",
+        "/items": ("name", "namespace"),
+        "/objects": "/metadata/name",
+    }
+
+
+def test_merge_keys_list_item_non_string_rejected(tmp_path: Path) -> None:
+    """Every component of a composite identity must be a non-empty string."""
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: /config/base.yaml
+    projection: /shared/app.yaml
+    policy:
+      merge_keys:
+        /servers: [id, 42]
+""",
+    )
+
+    with pytest.raises(ConfigError, match="string"):
+        load_config(cfg)
+
+
+def test_merge_keys_empty_list_rejected(tmp_path: Path) -> None:
+    """An empty composite identity is rejected."""
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: /config/base.yaml
+    projection: /shared/app.yaml
+    policy:
+      merge_keys:
+        /servers: []
+""",
+    )
+
+    with pytest.raises(ConfigError, match="non-empty"):
+        load_config(cfg)

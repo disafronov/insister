@@ -103,9 +103,9 @@ Objects and arrays support both strategies. Scalars support only `replace`.
 
 Array membership uses structural equality by default. Booleans are not treated as numeric values (`true` is not `1`).
 
-**Arrays of objects with an identity field**
+**Arrays of objects with an identity**
 
-For arrays of objects, structural equality is usually the wrong identity: updating a managed element (for example, changing a server's port) would otherwise append a duplicate instead of updating the existing element. Declare the identity field with `merge_keys`:
+For arrays of objects, structural equality is usually the wrong identity: updating a managed element (for example, changing a server's port) would otherwise append a duplicate instead of updating the existing element. Declare the identity with `merge_keys`:
 
 ```python
 policy = MergePolicy(merge_keys={"/servers": "id"})
@@ -115,15 +115,43 @@ reconcile(base, projection, policy)
 # {'servers': [{'id': 1, 'port': 80}, {'id': 2, 'port': 8080}]}
 ```
 
+An identity is one or more components:
+
+- a field name: `"id"`;
+- a JSON Pointer relative to the element (mappings only): `"/metadata/name"`;
+- a sequence of components for a composite identity: `["name", "namespace"]`.
+
+```python
+policy = MergePolicy(merge_keys={"/items": ["/metadata/namespace", "name"]})
+```
+
 With a merge key:
 
-- Managed elements are matched to the first Projection element with the same key value and merged recursively in place (managed fields win).
+- Managed elements are matched to the first Projection element with the same identity and merged recursively in place (managed fields win).
 - Unmatched Projection elements are preserved in place.
 - Unmatched managed elements are appended in Base order.
 - Duplicate Projection elements are preserved; only the first match is updated.
-- Projection elements without the key are left untouched.
+- Projection elements without the complete identity are left untouched.
 
-`merge_keys` is validated strictly against Base: the path must reference an array, every element must be an object, and every element must contain the key as a scalar. A `merge_keys` path covered by a `replace` override is rejected as contradictory.
+`merge_keys` is validated strictly against Base: the path must reference an array, every element must be an object, every identity component must resolve to a scalar, and element identities must be unique within each array. A `merge_keys` path covered by a `replace` override is rejected as contradictory.
+
+### Wildcard policy paths
+
+Policy paths (`overrides` and `merge_keys`) may contain `*`, which matches exactly one token: an array index or a mapping key. This is how a policy addresses values inside arrays, whose indices are dynamic:
+
+```python
+policy = MergePolicy(
+    merge_keys={"/servers": "id", "/servers/*/disks": "dev"},
+    overrides={"/servers/*/tags": "replace"},
+)
+```
+
+- `*` matches exactly one token at that position.
+- The most specific matching pattern (the one with the most literal tokens) wins; exact paths are the most specific.
+- Equally specific overlapping wildcard patterns with different values are rejected as ambiguous.
+- For `overrides`, a pattern that matches nothing in Base is a no-op. For `merge_keys`, a pattern whose literal prefix is absent from Base is an error; an existing empty container is accepted (there is simply nothing to validate yet).
+- A literal mapping key `*` cannot be addressed by a policy path.
+- An override for a field inside an array element only takes effect when that array is merged by identity (`merge_keys`); otherwise array elements are treated atomically.
 
 ### Replace
 
@@ -200,9 +228,9 @@ Document entry:
 - `projection` (path, required): application-facing Projection document.
 - `policy` (optional):
   - `overrides` (mapping): JSON Pointer path -> `union` or `replace`.
-  - `merge_keys` (mapping): JSON Pointer path to an array -> identity field name used to match array elements (for example `{"/servers": "id"}`).
+  - `merge_keys` (mapping): JSON Pointer path to an array -> element identity. The identity is a field name, a JSON Pointer relative to the element, or a list of components (for example `{"/servers": "id", "/items": ["name", "namespace"]}`).
 
-Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~`, `~1` for `/`).
+Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~`, `~1` for `/`), with the `*` extension: it matches exactly one token (an array index or a mapping key), which is how policy addresses elements of dynamically indexed arrays (for example `/servers/*/disks`).
 
 Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected. Path conflicts are validated statically at startup using symlink-resolved identities. The filesystem can change after startup (for example, symlink retargeting or remounts), so this check cannot guarantee that two configured paths never refer to the same file later.
 

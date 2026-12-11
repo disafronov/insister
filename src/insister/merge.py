@@ -12,15 +12,41 @@ semantics required by the Insister contract.
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
 from deepmerge import Merger
 
-from insister.jsonptr import is_prefix, parse_json_pointer, pointer_tokens_to_string
+from insister.jsonptr import parse_json_pointer, pointer_tokens_to_string
 
 StrategyName = str
 JsonValue = Any
+MergeKeySpec = str | Sequence[str]
+
+
+def _normalize_identity_spec(raw_path: str, raw_spec: object) -> tuple[str, ...]:
+    """Normalize and validate one merge key value into identity components."""
+    if isinstance(raw_spec, str):
+        parts: tuple[str, ...] = (raw_spec,)
+    elif isinstance(raw_spec, Sequence):
+        parts = tuple(raw_spec)
+    else:
+        parts = ()
+    if not parts or any(not isinstance(part, str) or not part for part in parts):
+        raise ValueError(
+            f"Invalid merge key {raw_spec!r} for path {raw_path!r}: must be a "
+            "non-empty string or a sequence of non-empty strings"
+        )
+    for part in parts:
+        if part.startswith("/"):
+            try:
+                parse_json_pointer(part)
+            except ValueError as exc:
+                raise ValueError(
+                    f"Invalid identity pointer {part!r} in merge key for path {raw_path!r}: {exc}"
+                ) from exc
+    return parts
 
 
 @dataclass(frozen=True)
@@ -29,12 +55,18 @@ class MergePolicy:
 
     ``overrides`` selects ``union``/``replace`` per JSON Pointer path.
     ``merge_keys`` selects identity-based array merging: the pointer must
-    address an array of objects, and the value names the field used to match
-    managed elements to existing ones (for example ``{"/servers": "id"}``).
+    address an array of objects, and the value names the identity of an
+    element. An identity is a field name, a JSON Pointer relative to the
+    element, or a sequence combining several such components (for example
+    ``{"/servers": "id", "/items": ["name", "namespace"]}``).
+
+    Policy paths may contain the ``*`` wildcard token, which matches exactly
+    one concrete path token (an array index or a mapping key) when the policy
+    is applied or validated.
     """
 
     overrides: dict[str, StrategyName] = field(default_factory=dict)
-    merge_keys: dict[str, str] = field(default_factory=dict)
+    merge_keys: dict[str, MergeKeySpec] = field(default_factory=dict)
 
     def normalized_overrides(self) -> dict[tuple[str, ...], StrategyName]:
         """Return validated overrides keyed by JSON Pointer tokens."""
@@ -51,40 +83,43 @@ class MergePolicy:
             normalized[tokens] = strategy
 
         # Reject contradictory/unreachable nested overrides under a replaced parent.
-        paths = sorted(normalized)
-        for i, parent in enumerate(paths):
-            if normalized[parent] != "replace":
+        # Only a strict pattern prefix guarantees unreachability: at equal length the
+        # more specific override wins, so the nested one stays reachable.
+        for parent, strategy in normalized.items():
+            if strategy != "replace":
                 continue
-            for child in paths[i + 1 :]:
-                if is_prefix(parent, child) and child != parent:
-                    parent_s = pointer_tokens_to_string(parent)
-                    child_s = pointer_tokens_to_string(child)
-                    raise ValueError(
-                        f"Contradictory or unreachable override: {child_s!r} is nested under "
-                        f"replace override {parent_s!r}"
-                    )
+            for child in normalized:
+                if child == parent or len(parent) >= len(child):
+                    continue
+                if not _pattern_covers(parent, child):
+                    continue
+                parent_s = pointer_tokens_to_string(parent)
+                child_s = pointer_tokens_to_string(child)
+                raise ValueError(
+                    f"Contradictory or unreachable override: {child_s!r} is nested under "
+                    f"replace override {parent_s!r}"
+                )
         return normalized
 
-    def normalized_merge_keys(self) -> dict[tuple[str, ...], str]:
-        """Return validated merge keys keyed by JSON Pointer tokens."""
-        normalized: dict[tuple[str, ...], str] = {}
-        for raw_path, key in self.merge_keys.items():
+    def normalized_merge_keys(self) -> dict[tuple[str, ...], tuple[str, ...]]:
+        """Return validated identity specs keyed by JSON Pointer tokens."""
+        normalized: dict[tuple[str, ...], tuple[str, ...]] = {}
+        for raw_path, raw_spec in self.merge_keys.items():
             tokens = parse_json_pointer(raw_path)
-            if not isinstance(key, str) or not key:
-                raise ValueError(
-                    f"Invalid merge key {key!r} for path {raw_path!r}: must be a non-empty string"
-                )
+            parts = _normalize_identity_spec(raw_path, raw_spec)
             if tokens in normalized:
                 raise ValueError(f"Duplicate merge_keys entry for JSON Pointer {raw_path!r}")
-            normalized[tokens] = key
+            normalized[tokens] = parts
         return normalized
 
     def validated(
         self,
-    ) -> tuple[dict[tuple[str, ...], StrategyName], dict[tuple[str, ...], str]]:
+    ) -> tuple[dict[tuple[str, ...], StrategyName], dict[tuple[str, ...], tuple[str, ...]]]:
         """Return normalized overrides and merge keys after cross-validation."""
         overrides = self.normalized_overrides()
         merge_keys = self.normalized_merge_keys()
+        _validate_pattern_ambiguity(overrides, what="override")
+        _validate_pattern_ambiguity(merge_keys, what="merge_keys")
         _validate_policy_consistency(overrides, merge_keys)
         return overrides, merge_keys
 
@@ -149,6 +184,71 @@ def _freeze(value: JsonValue) -> tuple[object, ...]:
     raise TypeError(f"Unsupported value type: {type(value).__name__}")
 
 
+def _pattern_matches(pattern: tuple[str, ...], path: tuple[str, ...]) -> bool:
+    """Return True when a policy pattern matches a concrete path."""
+    if len(pattern) != len(path):
+        return False
+    return all(pat in ("*", token) for pat, token in zip(pattern, path, strict=True))
+
+
+def _literal_count(pattern: tuple[str, ...]) -> int:
+    """Return the number of non-wildcard tokens in a pattern (its specificity)."""
+    return sum(1 for token in pattern if token != "*")
+
+
+def _patterns_overlap(left: tuple[str, ...], right: tuple[str, ...]) -> bool:
+    """Return True when some concrete path could match both patterns."""
+    if len(left) != len(right):
+        return False
+    return all(a in (b, "*") or b == "*" for a, b in zip(left, right, strict=True))
+
+
+def _pattern_covers(prefix: tuple[str, ...], path: tuple[str, ...]) -> bool:
+    """Return True when every path matched by ``path`` is nested under ``prefix``.
+
+    A wildcard in ``prefix`` covers any token. A wildcard in ``path`` is not
+    covered by a literal prefix token because it may match outside it.
+    """
+    if len(prefix) > len(path):
+        return False
+    return all(pre in ("*", token) for pre, token in zip(prefix, path, strict=False))
+
+
+def _lookup_policy[ValueT](
+    mapping: Mapping[tuple[str, ...], ValueT], path: tuple[str, ...]
+) -> ValueT | None:
+    """Resolve a concrete path against exact and wildcard policy patterns."""
+    exact = mapping.get(path)
+    if exact is not None:
+        return exact
+    best: ValueT | None = None
+    best_score = -1
+    for pattern, value in mapping.items():
+        if _pattern_matches(pattern, path):
+            score = _literal_count(pattern)
+            if score > best_score:
+                best = value
+                best_score = score
+    return best
+
+
+def _validate_pattern_ambiguity(mapping: Mapping[tuple[str, ...], object], *, what: str) -> None:
+    """Reject equally specific overlapping patterns with different values."""
+    items = sorted(mapping.items())
+    for index, (left, left_value) in enumerate(items):
+        for right, right_value in items[index + 1 :]:
+            if (
+                _patterns_overlap(left, right)
+                and _literal_count(left) == _literal_count(right)
+                and left_value != right_value
+            ):
+                raise ValueError(
+                    f"Ambiguous {what} patterns {pointer_tokens_to_string(left)!r} and "
+                    f"{pointer_tokens_to_string(right)!r}: both match the same paths "
+                    "with equal specificity but different values"
+                )
+
+
 def _array_union(base_list: list[JsonValue], projection_list: list[JsonValue]) -> list[JsonValue]:
     """Union arrays by keeping projection items and appending missing base items."""
     # Preserve existing projection elements (including duplicates) and order.
@@ -164,28 +264,58 @@ def _array_union(base_list: list[JsonValue], projection_list: list[JsonValue]) -
     return merged
 
 
+def _identity_component(element: dict[str, JsonValue], part: str) -> tuple[bool, JsonValue]:
+    """Resolve one identity component (field name or relative JSON Pointer)."""
+    if part.startswith("/"):
+        return _lookup_base_path(element, parse_json_pointer(part))
+    if part in element:
+        return True, element[part]
+    return False, None
+
+
+def _element_identity(element: JsonValue, spec: tuple[str, ...]) -> tuple[object, ...] | None:
+    """Return the frozen identity of an element, or None when incomplete.
+
+    Each identity component is either a field name or a JSON Pointer relative
+    to the element. Components must resolve to scalars.
+    """
+    if not isinstance(element, dict):
+        return None
+    identity: list[object] = []
+    for part in spec:
+        found, value = _identity_component(element, part)
+        if not found or not _is_scalar(value):
+            return None
+        identity.append(_freeze(value))
+    return tuple(identity)
+
+
 def _array_merge_by_key(
     config: Merger,
     path: list[object],
     projection_list: list[JsonValue],
     managed_list: list[JsonValue],
-    key: str,
+    spec: tuple[str, ...],
 ) -> list[JsonValue]:
-    """Union arrays of objects, matching managed elements by an identity key.
+    """Union arrays of objects, matching managed elements by identity.
 
     Managed elements are matched to the first projection element carrying the
-    same key value and merged recursively (managed fields win). Unmatched
+    same identity and merged recursively (managed fields win). Unmatched
     projection elements are preserved in place. Unmatched managed elements are
     appended in managed order. Duplicate projection elements are preserved.
     """
     merged = list(projection_list)
     positions: dict[tuple[object, ...], int] = {}
     for index, item in enumerate(merged):
-        if isinstance(item, dict) and key in item and _is_scalar(item[key]):
-            positions.setdefault(_freeze(item[key]), index)
+        identity = _element_identity(item, spec)
+        if identity is not None:
+            positions.setdefault(identity, index)
 
     for managed in managed_list:
-        identity = _freeze(managed[key])
+        identity = _element_identity(managed, spec)
+        if identity is None:  # pragma: no cover - Base is validated before merging
+            merged.append(copy.deepcopy(managed))
+            continue
         target = positions.get(identity)
         if target is None:
             positions[identity] = len(merged)
@@ -203,7 +333,7 @@ def _strategy_for_path(
     base_value: JsonValue,
 ) -> StrategyName:
     """Resolve the effective strategy for a concrete path."""
-    strategy = overrides.get(path)
+    strategy = _lookup_policy(overrides, path)
     if strategy is None:
         # Defaults: objects/arrays union, scalars replace.
         return "replace" if _is_scalar(base_value) else "union"
@@ -238,28 +368,66 @@ def _lookup_base_path(base: JsonValue, path: tuple[str, ...]) -> tuple[bool, Jso
     return True, current
 
 
+def _resolve_base_paths(
+    base: JsonValue, pattern: tuple[str, ...]
+) -> list[tuple[tuple[str, ...], JsonValue]]:
+    """Expand a policy pattern against Base into concrete (path, value) matches.
+
+    ``*`` expands to every mapping key or array index at that position.
+    Explicit numeric tokens do not descend into arrays, matching
+    :func:`_lookup_base_path` semantics.
+    """
+    matches: list[tuple[tuple[str, ...], JsonValue]] = [((), base)]
+    for token in pattern:
+        next_matches: list[tuple[tuple[str, ...], JsonValue]] = []
+        for path, value in matches:
+            if token == "*":
+                if isinstance(value, dict):
+                    for key, child in value.items():
+                        next_matches.append(((*path, key), child))
+                elif isinstance(value, list):
+                    for index, child in enumerate(value):
+                        next_matches.append(((*path, str(index)), child))
+            elif isinstance(value, dict) and token in value:
+                next_matches.append(((*path, token), value[token]))
+        matches = next_matches
+        if not matches:
+            break
+    return matches
+
+
+def _literal_prefix_present(base: JsonValue, pattern: tuple[str, ...]) -> bool:
+    """Return True when the literal prefix before the first wildcard exists."""
+    prefix: list[str] = []
+    for token in pattern:
+        if token == "*":
+            break
+        prefix.append(token)
+    found, _ = _lookup_base_path(base, tuple(prefix))
+    return found
+
+
 def _validate_overrides_against_base(
     overrides: dict[tuple[str, ...], StrategyName], base: JsonValue
 ) -> None:
     """Validate overrides against Base regardless of Projection contents."""
-    for path in overrides:
-        found, value = _lookup_base_path(base, path)
-        if not found:
-            # Override targets a path absent from Base; it has no effect but keep
-            # validation deterministic and reject scalar-union by static rule only when known.
-            # Unknown targets are validated structurally by path syntax; runtime no-op.
-            continue
-        _strategy_for_path(overrides, path, value)
+    for pattern in overrides:
+        for concrete, value in _resolve_base_paths(base, pattern):
+            _strategy_for_path(overrides, concrete, value)
 
 
 def _validate_policy_consistency(
     overrides: dict[tuple[str, ...], StrategyName],
-    merge_keys: dict[tuple[str, ...], str],
+    merge_keys: dict[tuple[str, ...], tuple[str, ...]],
 ) -> None:
     """Reject merge_keys that can never take effect because of a replace override."""
     for path in merge_keys:
         for parent, strategy in overrides.items():
-            if strategy == "replace" and is_prefix(parent, path):
+            if strategy != "replace":
+                continue
+            if parent != path and len(parent) >= len(path):
+                continue
+            if _pattern_covers(parent, path):
                 raise ValueError(
                     f"Contradictory merge_keys entry at "
                     f"{pointer_tokens_to_string(path)!r}: it is covered by "
@@ -267,36 +435,68 @@ def _validate_policy_consistency(
                 )
 
 
+def _base_element_identity(
+    element: JsonValue, spec: tuple[str, ...], *, pointer: str, index: int
+) -> tuple[object, ...]:
+    """Validate one Base element against an identity spec and freeze it."""
+    if not isinstance(element, dict):
+        raise ValueError(
+            f"merge_keys path {pointer!r}: Base array element {index} is not an object"
+        )
+    identity: list[object] = []
+    for part in spec:
+        found, component = _identity_component(element, part)
+        if not found:
+            if part.startswith("/"):
+                raise ValueError(
+                    f"merge_keys path {pointer!r}: Base array element {index} "
+                    f"has no identity component at {part!r}"
+                )
+            raise ValueError(
+                f"merge_keys path {pointer!r}: Base array element {index} has no {part!r} key"
+            )
+        if not _is_scalar(component):
+            raise ValueError(
+                f"merge_keys path {pointer!r}: Base array element {index} key "
+                f"{part!r} must be a scalar"
+            )
+        identity.append(_freeze(component))
+    return tuple(identity)
+
+
 def _validate_merge_keys_against_base(
-    merge_keys: dict[tuple[str, ...], str], base: JsonValue
+    merge_keys: dict[tuple[str, ...], tuple[str, ...]], base: JsonValue
 ) -> None:
     """Validate that every merge_keys target is a Base array of keyed objects."""
-    for path, key in merge_keys.items():
-        pointer = pointer_tokens_to_string(path)
-        found, value = _lookup_base_path(base, path)
-        if not found:
+    for pattern, spec in merge_keys.items():
+        pointer = pointer_tokens_to_string(pattern)
+        matches = _resolve_base_paths(base, pattern)
+        if not matches:
+            # An empty container is a valid Base for a nested wildcard path:
+            # the prefix exists, there is simply nothing to validate yet.
+            if _literal_prefix_present(base, pattern):
+                continue
             raise ValueError(f"merge_keys path {pointer!r} is not present in Base")
-        if not isinstance(value, list):
-            raise ValueError(f"merge_keys path {pointer!r} must reference an array in Base")
-        for index, item in enumerate(value):
-            if not isinstance(item, dict):
+        for concrete, value in matches:
+            concrete_pointer = pointer_tokens_to_string(concrete)
+            if not isinstance(value, list):
                 raise ValueError(
-                    f"merge_keys path {pointer!r}: Base array element {index} is not an object"
+                    f"merge_keys path {concrete_pointer!r} must reference an array in Base"
                 )
-            if key not in item:
-                raise ValueError(
-                    f"merge_keys path {pointer!r}: Base array element {index} has no {key!r} key"
-                )
-            if not _is_scalar(item[key]):
-                raise ValueError(
-                    f"merge_keys path {pointer!r}: Base array element {index} key "
-                    f"{key!r} must be a scalar"
-                )
+            identities: set[tuple[object, ...]] = set()
+            for index, item in enumerate(value):
+                frozen = _base_element_identity(item, spec, pointer=concrete_pointer, index=index)
+                if frozen in identities:
+                    raise ValueError(
+                        f"merge_keys path {concrete_pointer!r}: duplicate identity in "
+                        f"Base array element {index}"
+                    )
+                identities.add(frozen)
 
 
 def _make_merger(
     overrides: dict[tuple[str, ...], StrategyName],
-    merge_keys: dict[tuple[str, ...], str],
+    merge_keys: dict[tuple[str, ...], tuple[str, ...]],
 ) -> Merger:
     """Create a deepmerge Merger with path-aware strategies.
 
@@ -335,7 +535,7 @@ def _make_merger(
         strategy = _strategy_for_path(overrides, pointer, nxt)
         if strategy == "replace":
             return copy.deepcopy(nxt)
-        merge_key = merge_keys.get(pointer)
+        merge_key = _lookup_policy(merge_keys, pointer)
         if merge_key is not None:
             return _array_merge_by_key(config, path, base, nxt, merge_key)
         # Union: keep projection elements, append missing mandatory base elements.

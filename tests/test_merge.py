@@ -522,3 +522,216 @@ def test_merge_key_under_replace_override_rejected() -> None:
 def test_merge_key_rejects_empty_key() -> None:
     with pytest.raises(ValueError, match="non-empty"):
         MergePolicy(merge_keys={"/servers": ""}).normalized_merge_keys()
+
+
+def test_merge_key_nested_identity_pointer() -> None:
+    """Identity may be addressed by a JSON Pointer relative to the element."""
+    base = {"items": [{"metadata": {"name": "a"}, "v": 1}]}
+    projection = {
+        "items": [
+            {"metadata": {"name": "a"}, "v": 2},
+            {"metadata": {"name": "b"}, "v": 3},
+        ]
+    }
+    policy = MergePolicy(merge_keys={"/items": "/metadata/name"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "items": [
+            {"metadata": {"name": "a"}, "v": 1},
+            {"metadata": {"name": "b"}, "v": 3},
+        ]
+    }
+
+
+def test_merge_key_composite_identity() -> None:
+    """A list identity matches by the combination of all components."""
+    base = {
+        "items": [
+            {"name": "a", "ns": "x", "v": 1},
+            {"name": "a", "ns": "y", "v": 2},
+        ]
+    }
+    projection = {
+        "items": [
+            {"name": "a", "ns": "y", "v": 9},
+            {"name": "a", "ns": "x", "v": 8},
+        ]
+    }
+    policy = MergePolicy(merge_keys={"/items": ["name", "ns"]})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "items": [
+            {"name": "a", "ns": "y", "v": 2},
+            {"name": "a", "ns": "x", "v": 1},
+        ]
+    }
+
+
+def test_merge_key_composite_mixes_field_and_pointer() -> None:
+    """Composite identity components may mix field names and pointers."""
+    base = {"items": [{"metadata": {"ns": "x"}, "name": "a", "v": 1}]}
+    projection = {"items": [{"metadata": {"ns": "x"}, "name": "a", "v": 2}]}
+    policy = MergePolicy(merge_keys={"/items": ["/metadata/ns", "name"]})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"items": [{"metadata": {"ns": "x"}, "name": "a", "v": 1}]}
+
+
+def test_merge_key_projection_element_missing_identity_component_untouched() -> None:
+    """Projection elements lacking any identity component are left untouched."""
+    base = {"items": [{"metadata": {"name": "a"}, "v": 1}]}
+    projection = {"items": [{"metadata": {}, "v": 2}]}
+    policy = MergePolicy(merge_keys={"/items": "/metadata/name"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "items": [
+            {"metadata": {}, "v": 2},
+            {"metadata": {"name": "a"}, "v": 1},
+        ]
+    }
+
+
+def test_merge_key_duplicate_identity_in_base_rejected() -> None:
+    """Ambiguous declarative ownership (duplicate identity in Base) is rejected."""
+    base = {"servers": [{"id": 1, "p": 1}, {"id": 1, "p": 2}]}
+
+    with pytest.raises(ValueError, match="duplicate identity"):
+        reconcile(base, {}, MergePolicy(merge_keys={"/servers": "id"}))
+
+
+def test_wildcard_merge_key_for_nested_array() -> None:
+    """A wildcard lets merge_keys address arrays nested in array elements."""
+    base = {"servers": [{"id": 1, "disks": [{"dev": "sda", "size": 10}]}]}
+    projection = {
+        "servers": [
+            {
+                "id": 1,
+                "disks": [{"dev": "sda", "size": 999}, {"dev": "sdb", "size": 5}],
+            }
+        ]
+    }
+    policy = MergePolicy(merge_keys={"/servers": "id", "/servers/*/disks": "dev"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "servers": [
+            {
+                "id": 1,
+                "disks": [{"dev": "sda", "size": 10}, {"dev": "sdb", "size": 5}],
+            }
+        ]
+    }
+
+
+def test_wildcard_merge_key_matches_mapping_keys() -> None:
+    """A wildcard also matches single mapping keys, not only array indices."""
+    base = {"apps": {"web": {"servers": [{"id": 1, "port": 80}]}}}
+    projection = {"apps": {"web": {"servers": [{"id": 1, "port": 9999}]}}}
+    policy = MergePolicy(merge_keys={"/apps/*/servers": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"apps": {"web": {"servers": [{"id": 1, "port": 80}]}}}
+
+
+def test_wildcard_override_inside_array_element() -> None:
+    """A wildcard override applies to fields of identity-matched elements."""
+    base = {"servers": [{"id": 1, "tags": ["a"]}]}
+    projection = {"servers": [{"id": 1, "tags": ["b", "c"]}]}
+    policy = MergePolicy(
+        merge_keys={"/servers": "id"},
+        overrides={"/servers/*/tags": "replace"},
+    )
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"servers": [{"id": 1, "tags": ["a"]}]}
+
+
+def test_wildcard_override_matches_mapping_keys() -> None:
+    """A wildcard override applies to every matching mapping entry."""
+    base = {"agents": {"a": {"allow": ["read"]}, "b": {"allow": ["write"]}}}
+    projection = {"agents": {"a": {"allow": ["read", "exec"]}, "b": {"allow": ["write", "exec"]}}}
+    policy = MergePolicy(overrides={"/agents/*/allow": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {"agents": {"a": {"allow": ["read"]}, "b": {"allow": ["write"]}}}
+
+
+def test_wildcard_merge_key_validated_against_every_matched_element() -> None:
+    """Every Base element matched by the wildcard must satisfy the merge key."""
+    base = {"servers": [{"id": 1, "disks": [{"dev": "sda"}]}, {"id": 2, "disks": [{"size": 1}]}]}
+    policy = MergePolicy(merge_keys={"/servers": "id", "/servers/*/disks": "dev"})
+
+    with pytest.raises(ValueError, match=r"has no 'dev' key"):
+        reconcile(base, {}, policy)
+
+
+def test_wildcard_merge_key_with_empty_base_array_is_allowed() -> None:
+    """An empty Base array makes the wildcard match nothing; the policy stays valid."""
+    policy = MergePolicy(merge_keys={"/servers": "id", "/servers/*/disks": "dev"})
+
+    result = reconcile({"servers": []}, {}, policy)
+
+    assert result == {"servers": []}
+
+
+def test_wildcard_merge_key_without_base_prefix_rejected() -> None:
+    """A wildcard path whose literal prefix is absent from Base is rejected."""
+    with pytest.raises(ValueError, match="not present in Base"):
+        reconcile({}, {}, MergePolicy(merge_keys={"/servers/*/disks": "dev"}))
+
+
+def test_exact_override_wins_over_wildcard() -> None:
+    """The most specific override (fewest wildcards) is applied."""
+    base = {"servers": [{"id": 1, "tags": ["a"]}, {"id": 2, "tags": ["x"]}]}
+    projection = {"servers": [{"id": 1, "tags": ["b"]}, {"id": 2, "tags": ["y"]}]}
+    policy = MergePolicy(
+        merge_keys={"/servers": "id"},
+        overrides={"/servers/*/tags": "replace", "/servers/0/tags": "union"},
+    )
+
+    result = reconcile(base, projection, policy)
+
+    assert result == {
+        "servers": [
+            {"id": 1, "tags": ["b", "a"]},
+            {"id": 2, "tags": ["x"]},
+        ]
+    }
+
+
+def test_ambiguous_wildcard_overrides_rejected() -> None:
+    """Equally specific overlapping wildcard overrides are ambiguous."""
+    policy = MergePolicy(overrides={"/a/*": "union", "/*/b": "replace"})
+
+    with pytest.raises(ValueError, match="Ambiguous"):
+        policy.validated()
+
+
+def test_wildcard_replace_makes_nested_override_unreachable() -> None:
+    """An override nested under a guaranteed replace subtree is unreachable."""
+    policy = MergePolicy(overrides={"/servers/*": "replace", "/servers/*/tags": "union"})
+
+    with pytest.raises(ValueError, match=r"contradict|unreachable|replace"):
+        policy.validated()
+
+
+def test_merge_key_under_wildcard_replace_rejected() -> None:
+    """A merge key entirely covered by a replace override can never run."""
+    policy = MergePolicy(
+        overrides={"/servers/*/disks": "replace"},
+        merge_keys={"/servers/*/disks": "dev"},
+    )
+
+    with pytest.raises(ValueError, match="replace override"):
+        policy.validated()

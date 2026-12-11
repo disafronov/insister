@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from insister.jsonptr import parse_json_pointer
-from insister.merge import MergePolicy
+from insister.merge import MergeKeySpec, MergePolicy
 
 
 class ConfigError(ValueError):
@@ -129,19 +129,27 @@ def _parse_policy(value: Any, *, context: str) -> MergePolicy:
     merge_keys_raw = mapping.get("merge_keys", {})
     merge_keys_mapping = _expect_mapping(merge_keys_raw, context=f"{context}.merge_keys")
 
-    merge_keys: dict[str, str] = {}
-    for raw_path, key in merge_keys_mapping.items():
-        if not isinstance(key, str) or not key:
-            raise ConfigError(
-                f"Merge key for {raw_path!r} in {context}.merge_keys must be a non-empty string"
-            )
+    merge_keys: dict[str, MergeKeySpec] = {}
+    for raw_path, raw_key in merge_keys_mapping.items():
         try:
             parse_json_pointer(raw_path)
         except ValueError as exc:
             raise ConfigError(
                 f"Invalid JSON Pointer in {context}.merge_keys: {raw_path!r}"
             ) from exc
-        merge_keys[raw_path] = key
+        if isinstance(raw_key, str) and raw_key:
+            merge_keys[raw_path] = raw_key
+        elif (
+            isinstance(raw_key, list)
+            and raw_key
+            and all(isinstance(part, str) and part for part in raw_key)
+        ):
+            merge_keys[raw_path] = tuple(raw_key)
+        else:
+            raise ConfigError(
+                f"Merge key for {raw_path!r} in {context}.merge_keys must be a non-empty "
+                "string or a non-empty list of non-empty strings"
+            )
 
     policy = MergePolicy(overrides=overrides, merge_keys=merge_keys)
     try:
