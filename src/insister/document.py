@@ -14,6 +14,7 @@ from insister.merge import _json_equal, _validate_document
 JsonValue = Any
 
 SUPPORTED_SUFFIXES = {".json": "json", ".json5": "json5", ".yaml": "yaml", ".yml": "yaml"}
+MAX_YAML_NODES = 100_000
 
 
 class DocumentError(ValueError):
@@ -102,6 +103,33 @@ def _safe_yaml_error(exc: Exception) -> str:
     return type(exc).__name__
 
 
+def _check_yaml_expansion(data: JsonValue) -> None:
+    """Bound the logical tree size before recursive processing of YAML aliases."""
+    sizes: dict[int, int] = {}
+    active: set[int] = set()
+
+    def count(value: JsonValue) -> int:
+        if not isinstance(value, (dict, list)):
+            return 1
+        identity = id(value)
+        if identity in active:
+            raise DocumentError("YAML aliases form a cyclic structure")
+        if identity in sizes:
+            return sizes[identity]
+        active.add(identity)
+        size = 1
+        children = value.values() if isinstance(value, dict) else value
+        for child in children:
+            size += count(child)
+            if size > MAX_YAML_NODES:
+                raise DocumentError(f"YAML document exceeds {MAX_YAML_NODES} expanded nodes")
+        active.remove(identity)
+        sizes[identity] = size
+        return size
+
+    count(data)
+
+
 def _load_yaml(text: str) -> JsonValue:
     try:
         loader = _DuplicateKeySafeLoader(text)
@@ -117,6 +145,7 @@ def _load_yaml(text: str) -> JsonValue:
                 raise DocumentError("YAML multi-document streams are not supported")
         finally:
             loader.dispose()
+        _check_yaml_expansion(data)
     except DocumentError:
         raise
     except yaml.YAMLError as exc:

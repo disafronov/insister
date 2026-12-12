@@ -189,6 +189,8 @@ Base and Projection may use different formats. The merge engine operates on a co
 
 Insister rejects unsupported or ambiguous structures (for example: duplicate keys, non-string YAML mapping keys, unsupported YAML tags, cyclic structures, non-finite numbers, or YAML values that do not map to JSON-compatible semantics).
 
+YAML documents are limited to 100,000 logical value nodes after alias expansion (each mapping, sequence and scalar value counts as one; mapping keys are not counted). Oversized documents are rejected before recursive validation. Ordinary aliases within the limit remain supported.
+
 Comments/formatting/anchors are not preserved. Semantically unchanged documents are not rewritten.
 
 ## Controller configuration

@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from insister import document
 from insister.document import DocumentError, dumps_document, load_document, parse_document_text
 
 
@@ -87,3 +88,33 @@ def test_dump_yaml_round_trip() -> None:
     data = {"a": 1, "b": [True, None, "x"]}
     text = dumps_document(data, fmt="yaml")
     assert parse_document_text(text, fmt="yaml", source="rt") == data
+
+
+def test_reject_yaml_alias_expansion() -> None:
+    lines = ["a0: &a0 [1]"]
+    lines.extend(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 17))
+    with pytest.raises(DocumentError, match=r"expanded nodes"):
+        parse_document_text("\n".join(lines), fmt="yaml")
+
+
+def test_yaml_alias_expansion_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    text = "a: &a [1]\nb: *a"
+    monkeypatch.setattr(document, "MAX_YAML_NODES", 5)
+    assert parse_document_text(text, fmt="yaml") == {"a": [1], "b": [1]}
+    monkeypatch.setattr(document, "MAX_YAML_NODES", 4)
+    with pytest.raises(DocumentError, match=r"expanded nodes"):
+        parse_document_text(text, fmt="yaml")
+
+
+def test_reject_recursive_yaml_alias() -> None:
+    with pytest.raises(DocumentError, match=r"cyclic"):
+        parse_document_text("a: &a [*a]", fmt="yaml")
+
+
+def test_ordinary_yaml_aliases_are_supported() -> None:
+    text = "defaults: &defaults {a: 1, b: [2, 3]}\nfirst: *defaults\nsecond: *defaults\n"
+    assert parse_document_text(text, fmt="yaml") == {
+        "defaults": {"a": 1, "b": [2, 3]},
+        "first": {"a": 1, "b": [2, 3]},
+        "second": {"a": 1, "b": [2, 3]},
+    }
