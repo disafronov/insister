@@ -89,8 +89,10 @@ def _collect_diff_paths(before: Any, after: Any, prefix: str = "") -> list[str]:
 class Controller:
     """Reconciles configured documents on startup, on changes, and periodically."""
 
-    def __init__(self, config: InsisterConfig) -> None:
+    def __init__(self, config: InsisterConfig, *, dry_run: bool = False) -> None:
         self.config = config
+        # Dry-run computes and reports changes without touching the Projection.
+        self.dry_run = dry_run
         self._states = {doc.name: DocumentState(config=doc) for doc in config.documents}
         self._observer = Observer()
         self._stop_event = threading.Event()
@@ -334,6 +336,19 @@ class Controller:
         if projection_text_before == new_text:
             logger.debug(
                 "projection_text_unchanged", extra={"document": doc.name, "reason": reason}
+            )
+            return
+
+        if self.dry_run:
+            logger.info(
+                "projection_would_change",
+                extra={
+                    "document": doc.name,
+                    "reason": reason,
+                    "path": str(doc.projection),
+                    "changed_paths": _collect_diff_paths(projection, reconciled),
+                    "initialized": projection_missing,
+                },
             )
             return
 

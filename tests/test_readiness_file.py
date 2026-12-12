@@ -396,3 +396,33 @@ def test_startup_fails_when_stale_readiness_cannot_be_removed(tmp_path: Path) ->
     assert readiness.is_dir()
     assert projection.read_bytes() == projection_before
     assert _load_json(projection) == {"managed": 999, "user": "keep"}
+
+
+def test_dry_run_requires_once(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    config, _base, _projection = _write_config(tmp_path)
+
+    code = cli_main(["reconcile", "--config", str(config), "--dry-run"])
+
+    assert code == 2
+    assert "--dry-run requires --once" in capsys.readouterr().err
+
+
+def test_dry_run_does_not_touch_projection_or_readiness(tmp_path: Path) -> None:
+    config, _base, projection = _write_config(tmp_path)
+    readiness = tmp_path / "ready"
+
+    code = cli_main(
+        [
+            "reconcile",
+            "--config",
+            str(config),
+            "--once",
+            "--dry-run",
+            "--readiness-file",
+            str(readiness),
+        ]
+    )
+
+    assert code == 0
+    assert not readiness.exists()
+    assert _load_json(projection) == {"managed": 999, "user": "keep"}

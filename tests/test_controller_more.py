@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import logging
 import threading
 import time
 from pathlib import Path
+
+import pytest
 
 from insister.config import load_config
 from insister.controller import Controller
@@ -181,3 +184,54 @@ watch:
     controller.stop()
     t.join(timeout=5)
     assert ok
+
+
+def test_dry_run_reports_change_without_writing(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level(logging.INFO, logger="insister")
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 2}')
+    _write(projection, '{"managed": 1, "user": "keep"}')
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+""",
+    )
+    before = projection.read_text(encoding="utf-8")
+
+    controller = Controller(load_config(cfg), dry_run=True)
+    assert controller.run_once() == 0
+
+    assert projection.read_text(encoding="utf-8") == before
+    records = [r for r in caplog.records if r.getMessage() == "projection_would_change"]
+    assert records
+    # `extra=` fields are attached dynamically; LogRecord does not declare them.
+    assert records[0].changed_paths == ["/managed"]  # type: ignore[attr-defined]
+
+
+def test_dry_run_initializes_nothing(tmp_path: Path) -> None:
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    cfg = tmp_path / "insister.yaml"
+    _write(base, '{"managed": 2}')
+    _write(
+        cfg,
+        f"""
+documents:
+  - name: app
+    base: {base}
+    projection: {projection}
+""",
+    )
+
+    controller = Controller(load_config(cfg), dry_run=True)
+    assert controller.run_once() == 0
+
+    assert not projection.exists()
