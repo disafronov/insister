@@ -121,3 +121,24 @@ documents:
     tb = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
     assert SECRET not in str(exc)
     assert SECRET not in tb
+
+
+def test_cli_validate_documents_does_not_leak_secret(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    bad = tmp_path / "config.yaml"
+    base = tmp_path / "base.json"
+    proj = tmp_path / "proj.json"
+    _write(base, '{"password": "' + SECRET + '", broken}')
+    _write(proj, '{"ok": true}')
+    _write(
+        bad,
+        f"documents:\n  - name: app\n    base: {base}\n    projection: {proj}\n",
+    )
+
+    code = main(["validate", "--config", str(bad), "--documents"])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert SECRET not in captured.out
+    assert SECRET not in captured.err

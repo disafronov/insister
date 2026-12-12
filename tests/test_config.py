@@ -6,6 +6,7 @@ from pathlib import Path
 
 import pytest
 
+from insister.cli import main
 from insister.config import ConfigError, load_config
 
 
@@ -465,3 +466,75 @@ documents:
 
     with pytest.raises(ConfigError, match="non-empty"):
         load_config(cfg)
+
+
+def _doc_config(tmp_path: Path, *, base: Path, projection: Path, policy: str = "") -> Path:
+    return _write(
+        tmp_path,
+        "insister.yaml",
+        f"documents:\n  - name: app\n    base: {base}\n    projection: {projection}\n{policy}",
+    )
+
+
+def test_validate_documents_checks_merge_keys_against_base(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _write(tmp_path, "base.yaml", "servers:\n  - name: a\n")
+    projection = _write(tmp_path, "projection.json", "{}\n")
+    cfg = _doc_config(
+        tmp_path,
+        base=base,
+        projection=projection,
+        policy="    policy:\n      merge_keys:\n        /servers: id\n",
+    )
+
+    code = main(["validate", "--config", str(cfg), "--documents"])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "has no 'id' key" in captured.err
+
+
+def test_validate_documents_reports_missing_base(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    projection = _write(tmp_path, "projection.json", "{}\n")
+    cfg = _doc_config(tmp_path, base=tmp_path / "missing.yaml", projection=projection)
+
+    code = main(["validate", "--config", str(cfg), "--documents"])
+    captured = capsys.readouterr()
+
+    assert code == 1
+    assert "Base document is missing" in captured.err
+
+
+def test_validate_documents_accepts_valid_document(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    base = _write(tmp_path, "base.yaml", "servers:\n  - id: a\n")
+    projection = _write(tmp_path, "projection.json", "{}\n")
+    cfg = _doc_config(
+        tmp_path,
+        base=base,
+        projection=projection,
+        policy="    policy:\n      merge_keys:\n        /servers: id\n",
+    )
+
+    code = main(["validate", "--config", str(cfg), "--documents"])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert "documents checked" in captured.out
+
+
+def test_validate_without_documents_does_not_require_them(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """GitOps may provision documents after the config; opt-in keeps that working."""
+    cfg = _doc_config(tmp_path, base=tmp_path / "missing.yaml", projection=tmp_path / "x.json")
+
+    code = main(["validate", "--config", str(cfg)])
+    captured = capsys.readouterr()
+
+    assert code == 0
+    assert "Configuration is valid" in captured.out

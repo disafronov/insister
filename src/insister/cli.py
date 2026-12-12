@@ -15,6 +15,8 @@ from typing import Any
 from insister import __version__
 from insister.config import ConfigError, InsisterConfig, _path_identity, load_config
 from insister.controller import Controller
+from insister.document import DocumentError, load_document
+from insister.merge import reconcile
 
 LOG = logging.getLogger("insister")
 
@@ -92,6 +94,14 @@ def _build_parser() -> argparse.ArgumentParser:
     validate = sub.add_parser("validate", help="Validate configuration without reconciling.")
     validate.add_argument(
         "--config", required=True, type=Path, help="Path to Insister config file."
+    )
+    validate.add_argument(
+        "--documents",
+        action="store_true",
+        help=(
+            "Also load Base and Projection documents and validate the merge policy against "
+            "Base. Off by default because documents may be provisioned after the config."
+        ),
     )
 
     health = sub.add_parser("health", help="Check readiness file for container health checks.")
@@ -192,14 +202,58 @@ def _remove_readiness_file_on_exit(path: Path | None, *, attempts: int = 3) -> b
     return False
 
 
-def _cmd_validate(config_path: Path) -> int:
+def _document_errors(config: InsisterConfig) -> list[tuple[str, str]]:
+    """Return ``(document, error)`` pairs from loading and validating documents.
+
+    Policy validation lives in :func:`insister.merge.reconcile` because
+    ``merge_keys`` and overrides are checked against the actual Base document.
+    Running it here catches typos that would otherwise only surface when the
+    controller starts and readiness never becomes true.
+    """
+    errors: list[tuple[str, str]] = []
+    for doc in config.documents:
+        try:
+            base = load_document(doc.base)
+        except FileNotFoundError:
+            errors.append((doc.name, f"Base document is missing: {doc.base}"))
+            continue
+        except (DocumentError, OSError) as exc:
+            errors.append((doc.name, f"Base document is invalid: {doc.base}: {exc}"))
+            continue
+
+        projection: Any = base
+        try:
+            if doc.projection.exists():
+                projection = load_document(doc.projection)
+        except (DocumentError, OSError) as exc:
+            errors.append((doc.name, f"Projection document is invalid: {doc.projection}: {exc}"))
+            continue
+
+        try:
+            reconcile(base, projection, doc.policy)
+        except (ValueError, TypeError) as exc:
+            errors.append((doc.name, f"Policy is invalid for {doc.base}: {exc}"))
+    return errors
+
+
+def _cmd_validate(config_path: Path, *, documents: bool = False) -> int:
     try:
         config = load_config(config_path)
     except ConfigError as exc:
         LOG.error("config_invalid", extra={"path": str(config_path), "error": str(exc)})
         print(f"Configuration is invalid: {exc}", file=sys.stderr)
         return 2
-    print(f"Configuration is valid: {len(config.documents)} document(s)")
+    if not documents:
+        print(f"Configuration is valid: {len(config.documents)} document(s)")
+        return 0
+
+    errors = _document_errors(config)
+    if errors:
+        LOG.error("documents_invalid", extra={"errors": [name for name, _ in errors]})
+        for name, message in errors:
+            print(f"{name}: {message}", file=sys.stderr)
+        return 1
+    print(f"Configuration is valid: {len(config.documents)} document(s), documents checked")
     return 0
 
 
@@ -335,7 +389,7 @@ def main(argv: list[str] | None = None) -> int:
     _configure_logging(args.log_level)
 
     if args.command == "validate":
-        return _cmd_validate(args.config)
+        return _cmd_validate(args.config, documents=args.documents)
     if args.command == "health":
         return _cmd_health(args.readiness_file)
     if args.command == "reconcile":
