@@ -83,6 +83,14 @@ def _build_parser() -> argparse.ArgumentParser:
         "--once", action="store_true", help="Run one reconciliation pass and exit."
     )
     reconcile.add_argument(
+        "--dry-run",
+        action="store_true",
+        help=(
+            "Report projections that would change without writing them. Requires --once; "
+            "the readiness file is not touched."
+        ),
+    )
+    reconcile.add_argument(
         "--readiness-file",
         type=Path,
         default=None,
@@ -267,7 +275,14 @@ def _publish_readiness(controller: Controller, readiness_file: Path) -> None:
     # Final cleanup is performed by the main thread after join.
 
 
-def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None) -> int:
+def _cmd_reconcile(
+    config_path: Path, *, once: bool, readiness_file: Path | None, dry_run: bool = False
+) -> int:
+    # A dry run is a read-only preview: it must not create, refresh, or remove
+    # the readiness marker, even when one was passed on the command line.
+    if dry_run:
+        readiness_file = None
+
     # Detect the config-file overlap before any destructive operation.
     failure = _prepare_readiness_file(readiness_file, config_path, None)
     if failure is not None:
@@ -289,7 +304,7 @@ def _cmd_reconcile(config_path: Path, *, once: bool, readiness_file: Path | None
     if failure is not None:
         return failure
 
-    controller = Controller(config)
+    controller = Controller(config, dry_run=dry_run)
 
     if once:
         code = controller.run_once()
@@ -339,7 +354,15 @@ def main(argv: list[str] | None = None) -> int:
     if args.command == "health":
         return _cmd_health(args.readiness_file)
     if args.command == "reconcile":
-        return _cmd_reconcile(args.config, once=args.once, readiness_file=args.readiness_file)
+        if args.dry_run and not args.once:
+            print("--dry-run requires --once", file=sys.stderr)
+            return 2
+        return _cmd_reconcile(
+            args.config,
+            once=args.once,
+            readiness_file=args.readiness_file,
+            dry_run=args.dry_run,
+        )
 
     parser.print_help()
     return 2
