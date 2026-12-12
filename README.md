@@ -12,6 +12,7 @@ Many applications store configuration in a file they also rewrite at runtime. Tr
 
 - Mounting the file read-only breaks applications that need to persist their own settings.
 - Copying config once at startup does not enforce values continuously.
+- Include/drop-in mechanisms require application support, and applications that manage their own config often stop writing to anything covered by an include, so the application loses ownership of that part of its configuration.
 - Forking/patching the application couples deployment policy to application code.
 
 Insister keeps the application's config writable, but continuously reconciles selected values back to a declarative base.
