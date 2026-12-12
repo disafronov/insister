@@ -6,7 +6,7 @@ import copy
 
 import pytest
 
-from insister.merge import MergePolicy, reconcile
+from insister.merge import MergeKeySpec, MergePolicy, reconcile
 
 
 def test_recursive_object_union_preserves_unmanaged() -> None:
@@ -1005,3 +1005,15 @@ def test_witness_token_does_not_collide_with_user_literal() -> None:
     )
 
     policy.validated()  # /a/other is reachable; must not raise
+
+
+def test_policy_copies_mutable_fields() -> None:
+    overrides = {"/a": "replace"}
+    merge_keys: dict[str, MergeKeySpec] = {"/items": "id"}
+    policy = MergePolicy(overrides=overrides, merge_keys=merge_keys)
+
+    overrides["/b"] = "union"
+    merge_keys["/other"] = "key"
+
+    assert policy.overrides == {"/a": "replace"}
+    assert policy.merge_keys == {"/items": "id"}
