@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -148,3 +149,27 @@ def test_controller_preserves_projection_when_attributes_cannot_be_kept(
     assert projection.read_text(encoding="utf-8") == '{"managed": 1, "user": "keep"}\n'
     assert projection.stat().st_mode & 0o7777 == 0o640
     assert _tmp_files(projection) == []
+
+
+def test_controller_removes_only_stale_temp_files(tmp_path: Path) -> None:
+    """A killed run leaves temp files; fresh ones may belong to another publisher."""
+    base = tmp_path / "base.json"
+    projection = tmp_path / "projection.json"
+    config = tmp_path / "insister.yaml"
+    base.write_text('{"managed": 1}\n', encoding="utf-8")
+    projection.write_text('{"managed": 1}\n', encoding="utf-8")
+    config.write_text(
+        f"documents:\n  - name: app\n    base: {base}\n    projection: {projection}\n",
+        encoding="utf-8",
+    )
+    stale = projection.parent / f".{projection.name}.stale.tmp"
+    fresh = projection.parent / f".{projection.name}.fresh.tmp"
+    stale.write_text("old", encoding="utf-8")
+    fresh.write_text("new", encoding="utf-8")
+    old = time.time() - 2 * 60 * 60
+    os.utime(stale, (old, old))
+
+    assert Controller(load_config(config)).run_once() == 0
+
+    assert not stale.exists()
+    assert fresh.exists()

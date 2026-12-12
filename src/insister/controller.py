@@ -22,7 +22,7 @@ from insister.document import (
     parse_document_text,
     semantically_equal,
 )
-from insister.fs import prepare_atomic_text
+from insister.fs import cleanup_stale_temp_files, prepare_atomic_text
 from insister.merge import _json_equal as json_equal
 from insister.merge import reconcile
 
@@ -415,6 +415,22 @@ class Controller:
             f"Projection changed concurrently during reconciliation: {doc.projection}"
         )
 
+    def _cleanup_temp_files(self) -> None:
+        """Remove publication temp files left behind by a killed run."""
+        for doc in self.config.documents:
+            try:
+                removed = cleanup_stale_temp_files(doc.projection)
+            except Exception:
+                logger.exception(
+                    "stale_temp_cleanup_failed",
+                    extra={"document": doc.name, "path": str(doc.projection)},
+                )
+                continue
+            if removed:
+                logger.info(
+                    "stale_temp_files_removed", extra={"document": doc.name, "count": len(removed)}
+                )
+
     def reconcile_all(self, *, reason: str) -> dict[str, Exception | None]:
         results: dict[str, Exception | None] = {}
         for doc in self.config.documents:
@@ -436,6 +452,7 @@ class Controller:
             "controller_starting", extra={"documents": [d.name for d in self.config.documents]}
         )
         self._ready.clear()
+        self._cleanup_temp_files()
         self._start_watch()
         try:
             results = self.reconcile_all(reason="startup")
@@ -478,6 +495,7 @@ class Controller:
         logger.info(
             "oneshot_starting", extra={"documents": [d.name for d in self.config.documents]}
         )
+        self._cleanup_temp_files()
         results = self.reconcile_all(reason="once")
         errors = {name: exc for name, exc in results.items() if exc is not None}
         if errors:

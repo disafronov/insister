@@ -32,6 +32,7 @@ _CONTEXT_FIELDS = (
     "errors",
     "conflicts",
     "changed_paths",
+    "count",
 )
 
 

@@ -5,8 +5,13 @@ from __future__ import annotations
 import contextlib
 import os
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path
+
+# Temp files younger than this are left alone: another process may be
+# publishing, and a killed process leaves its file behind only on restart.
+STALE_TEMP_AGE_SECONDS = 3600.0
 
 
 def fsync_path(path: Path) -> None:
@@ -111,3 +116,29 @@ def prepare_atomic_text(path: Path, content: str, *, encoding: str = "utf-8") ->
         raise
 
     return PreparedAtomicText(path=path, tmp_path=tmp_path)
+
+
+def cleanup_stale_temp_files(
+    path: Path, *, older_than: float = STALE_TEMP_AGE_SECONDS
+) -> list[Path]:
+    """Remove publication temp files left behind by an interrupted run.
+
+    ``prepare_atomic_text`` writes ``.<name>.<random>.tmp`` next to the
+    published file. A process killed between preparation and commit leaves the
+    file behind, and nothing else removes it. Only files matching that exact
+    pattern and older than ``older_than`` seconds are removed, so a concurrent
+    publisher is not disturbed.
+
+    Returns the paths that were removed.
+    """
+    cutoff = time.time() - older_than
+    removed: list[Path] = []
+    for candidate in path.parent.glob(f".{path.name}.*.tmp"):
+        try:
+            if not candidate.is_file() or candidate.stat().st_mtime > cutoff:
+                continue
+            candidate.unlink()
+        except OSError:
+            continue
+        removed.append(candidate)
+    return removed
