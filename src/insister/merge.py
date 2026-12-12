@@ -68,6 +68,12 @@ class MergePolicy:
     overrides: dict[str, StrategyName] = field(default_factory=dict)
     merge_keys: dict[str, MergeKeySpec] = field(default_factory=dict)
 
+    def __post_init__(self) -> None:
+        # The dataclass is frozen, but dict fields are still mutable. Take a
+        # copy so a caller cannot change policy after validation.
+        object.__setattr__(self, "overrides", dict(self.overrides))
+        object.__setattr__(self, "merge_keys", dict(self.merge_keys))
+
     def normalized_overrides(self) -> dict[tuple[str, ...], StrategyName]:
         """Return validated overrides keyed by JSON Pointer tokens."""
         normalized: dict[tuple[str, ...], StrategyName] = {}
