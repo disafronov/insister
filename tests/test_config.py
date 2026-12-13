@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -313,6 +314,108 @@ documents:
 
     with pytest.raises(ConfigError, match=r"conflict|same"):
         load_config(cfg)
+
+
+def test_projection_same_as_config_file_rejected(tmp_path: Path) -> None:
+    """A Projection must never overwrite the Insister configuration itself."""
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        f"""
+documents:
+  - name: app
+    base: {tmp_path}/base.yaml
+    projection: {tmp_path}/insister.yaml
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|configuration"):
+        load_config(cfg)
+
+
+def test_projection_symlink_to_config_file_rejected(tmp_path: Path) -> None:
+    """A symlink alias of the configuration file is the same Projection path."""
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        f"""
+documents:
+  - name: app
+    base: {tmp_path}/base.yaml
+    projection: {tmp_path}/config-link.yaml
+""",
+    )
+    (tmp_path / "config-link.yaml").symlink_to(cfg)
+
+    with pytest.raises(ConfigError, match=r"conflict|configuration"):
+        load_config(cfg)
+
+
+def test_projection_relative_alias_of_config_file_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A cwd-relative Projection that names the configuration file must conflict."""
+    monkeypatch.chdir(tmp_path)
+    cfg = _write(
+        tmp_path,
+        "insister.yaml",
+        """
+documents:
+  - name: app
+    base: base.yaml
+    projection: insister.yaml
+""",
+    )
+
+    with pytest.raises(ConfigError, match=r"conflict|configuration"):
+        load_config(cfg)
+
+
+def test_projection_conflicts_with_symlinked_config_path(tmp_path: Path) -> None:
+    """The configuration is compared by identity even when loaded through a symlink.
+
+    Kubernetes-style mounts expose the configuration through a dynamic symlink.
+    Validation resolves it, while the configured paths themselves stay intact.
+    """
+    real_cfg = _write(
+        tmp_path,
+        "insister.real.yaml",
+        f"""
+documents:
+  - name: app
+    base: {tmp_path}/base.yaml
+    projection: {tmp_path}/insister.real.yaml
+""",
+    )
+    cfg_link = tmp_path / "insister.yaml"
+    cfg_link.symlink_to(real_cfg)
+
+    with pytest.raises(ConfigError, match=r"conflict|configuration"):
+        load_config(cfg_link)
+
+
+def test_projection_hard_link_to_config_file_is_allowed(tmp_path: Path) -> None:
+    """Hard links are not rejected, because publication replaces only the Projection entry.
+
+    ``os.replace`` swaps the directory entry, so the configuration inode reached
+    through its own path is never modified. Real path identity is unchanged.
+    """
+    cfg = _write(tmp_path, "insister.yaml", "placeholder: true\n")
+    hard_link = tmp_path / "hard-link.yaml"
+    os.link(cfg, hard_link)
+    cfg.write_text(
+        f"""
+documents:
+  - name: app
+    base: {tmp_path}/base.yaml
+    projection: {hard_link}
+""",
+        encoding="utf-8",
+    )
+
+    config = load_config(cfg)
+
+    assert config.documents[0].projection == hard_link
 
 
 def test_missing_projection_paths_do_not_conflict(tmp_path: Path) -> None:

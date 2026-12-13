@@ -204,7 +204,11 @@ def _load_raw_config(path: Path) -> Any:
 
 
 def load_config(path: Path) -> InsisterConfig:
-    """Load and validate an Insister controller configuration file."""
+    """Load and validate an Insister controller configuration file.
+
+    A Projection must not refer to the configuration file itself: publishing it
+    would overwrite the controller's own configuration.
+    """
     raw = _load_raw_config(path)
     mapping = _expect_mapping(raw, context="config")
     _reject_unknown_keys(mapping, allowed={"documents", "watch"}, context="config")
@@ -218,6 +222,7 @@ def load_config(path: Path) -> InsisterConfig:
     names: set[str] = set()
     projection_ids: set[Path] = set()
     base_ids: set[Path] = set()
+    config_id = _path_identity(path)
     for doc in documents:
         if doc.name in names:
             raise ConfigError(f"Duplicate document name: {doc.name!r}")
@@ -225,6 +230,11 @@ def load_config(path: Path) -> InsisterConfig:
 
         projection_id = _path_identity(doc.projection)
         base_id = _path_identity(doc.base)
+        if projection_id == config_id:
+            raise ConfigError(
+                f"Conflicting configuration path: projection of document {doc.name!r} "
+                f"refers to the Insister configuration file ({str(path)!r})"
+            )
         if projection_id in projection_ids:
             raise ConfigError(f"Conflicting/duplicate projection path: {str(projection_id)!r}")
         if projection_id in base_ids or base_id in projection_ids:
