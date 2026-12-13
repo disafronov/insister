@@ -3,10 +3,18 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Iterator
 
 import pytest
 
-from insister.merge import MergePolicy, reconcile
+from insister.document import dumps_document, parse_document_text
+from insister.merge import (
+    MergePolicy,
+    _freeze,
+    _json_equal,
+    _validate_document,
+    reconcile,
+)
 
 
 def test_recursive_object_union_preserves_unmanaged() -> None:
@@ -1005,3 +1013,115 @@ def test_witness_token_does_not_collide_with_user_literal() -> None:
     )
 
     policy.validated()  # /a/other is reachable; must not raise
+
+
+class _CountingList(list[object]):
+    """List that counts how many times it is iterated."""
+
+    visits = 0
+
+    def __iter__(self) -> Iterator[object]:
+        type(self).visits += 1
+        return super().__iter__()
+
+
+class _CountingStr(str):
+    """String that counts equality comparisons."""
+
+    comparisons = 0
+
+    def __eq__(self, other: object) -> bool:
+        type(self).comparisons += 1
+        return super().__eq__(other)
+
+    def __hash__(self) -> int:
+        return super().__hash__()
+
+
+def _shared_chain(depth: int, leaf: object) -> object:
+    """Return a list graph where every level references its child twice."""
+    node = leaf
+    for _ in range(depth):
+        node = [node, node]
+    return node
+
+
+def test_validate_document_walks_shared_subtrees_once() -> None:
+    """Successful subtree validation is memoized instead of repeated per alias."""
+    _CountingList.visits = 0
+    leaf = _CountingList([1])
+
+    _validate_document(_shared_chain(20, leaf), name="document")
+
+    # Without memoization the shared leaf is walked 2**20 times.
+    assert _CountingList.visits == 1
+
+
+def test_validate_document_still_rejects_cycles_in_shared_graphs() -> None:
+    """Cycle detection must survive memoization of successful subtrees."""
+    shared: list[object] = [1]
+    cyclic: list[object] = [shared, shared]
+    shared.append(cyclic)
+
+    with pytest.raises(ValueError, match="cyclic"):
+        _validate_document(cyclic, name="document")
+
+
+def test_freeze_walks_shared_subtrees_once() -> None:
+    """Freezing memoizes shared descendants instead of expanding every alias."""
+    _CountingList.visits = 0
+    leaf = _CountingList([1])
+
+    frozen = _freeze(_shared_chain(20, leaf))
+
+    # Without memoization the shared leaf is frozen 2**20 times.
+    assert _CountingList.visits == 1
+    assert frozen[0] == "array"
+
+
+def test_json_equal_walks_shared_subtrees_once() -> None:
+    """Structural equality memoizes already-compared shared subtree pairs."""
+    _CountingStr.comparisons = 0
+    depth = 20
+    left = _shared_chain(depth, _CountingStr("leaf"))
+    right = _shared_chain(depth, _CountingStr("leaf"))
+
+    assert _json_equal(left, right)
+
+    # Without memoization the leaves are compared 2**depth times. With it, only
+    # the leaf pair is compared, once per element of the first list level.
+    assert _CountingStr.comparisons == 2
+
+
+def test_reconcile_shared_yaml_subtrees_leaves_inputs_untouched() -> None:
+    """Reconciling aliased documents neither mutates inputs nor unmanaged values."""
+    base = parse_document_text(
+        "shared: &s {managed: 1}\nfirst: *s\nsecond: *s\n", fmt="yaml", source="base"
+    )
+    projection = parse_document_text(
+        "shared: &s {unmanaged: 2}\nfirst: *s\nextra: *s\n", fmt="yaml", source="projection"
+    )
+    base_before = copy.deepcopy(base)
+    projection_before = copy.deepcopy(projection)
+
+    result = reconcile(base, projection)
+
+    assert base == base_before
+    assert projection == projection_before
+    assert result == {
+        "shared": {"unmanaged": 2, "managed": 1},
+        "first": {"unmanaged": 2, "managed": 1},
+        "second": {"managed": 1},
+        "extra": {"unmanaged": 2},
+    }
+
+
+def test_reconciled_document_above_legacy_limit_round_trips() -> None:
+    """A reconciled document larger than the removed limit must be readable again."""
+    base = {"items": list(range(50_001))}
+    projection = {"items": list(range(50_001, 100_002))}
+
+    result = reconcile(base, projection)
+    text = dumps_document(result, fmt="yaml")
+
+    assert parse_document_text(text, fmt="yaml", source="round-trip") == result

@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 
-from insister import document
 from insister.document import DocumentError, dumps_document, load_document, parse_document_text
 
 
@@ -90,20 +89,34 @@ def test_dump_yaml_round_trip() -> None:
     assert parse_document_text(text, fmt="yaml", source="rt") == data
 
 
-def test_reject_yaml_alias_expansion() -> None:
+def test_accept_large_yaml_document_without_aliases() -> None:
+    # Regression: an arbitrary expanded-node limit used to reject large but
+    # ordinary documents. 100,001 values is one more than the removed limit.
+    text = "items:\n" + "- 1\n" * 100_001
+    data = parse_document_text(text, fmt="yaml", source="big")
+    assert len(data["items"]) == 100_001
+
+
+def test_accept_shared_yaml_alias_chain() -> None:
+    # Regression: a compact acyclic alias chain expands to 2**depth logical
+    # nodes, which the removed limit rejected. Sharing must be preserved.
+    depth = 20
     lines = ["a0: &a0 [1]"]
-    lines.extend(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, 17))
-    with pytest.raises(DocumentError, match=r"expanded nodes"):
-        parse_document_text("\n".join(lines), fmt="yaml")
+    lines.extend(f"a{i}: &a{i} [*a{i - 1}, *a{i - 1}]" for i in range(1, depth + 1))
+    data = parse_document_text("\n".join(lines), fmt="yaml", source="shared")
+    assert data["a0"] == [1]
+    assert data[f"a{depth}"][0] is data[f"a{depth - 1}"]
+    assert data[f"a{depth}"][1] is data[f"a{depth - 1}"]
 
 
-def test_yaml_alias_expansion_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
-    text = "a: &a [1]\nb: *a"
-    monkeypatch.setattr(document, "MAX_YAML_NODES", 5)
-    assert parse_document_text(text, fmt="yaml") == {"a": [1], "b": [1]}
-    monkeypatch.setattr(document, "MAX_YAML_NODES", 4)
-    with pytest.raises(DocumentError, match=r"expanded nodes"):
-        parse_document_text(text, fmt="yaml")
+def test_shared_yaml_aliases_round_trip() -> None:
+    text = "defaults: &d {a: [1, 2]}\nfirst: *d\nsecond: *d\n"
+    data = parse_document_text(text, fmt="yaml", source="shared")
+    dumped = dumps_document(data, fmt="yaml")
+    assert parse_document_text(dumped, fmt="yaml", source="round-trip") == data
+    # JSON serialization expands shared subtrees; it remains a valid document.
+    json_text = dumps_document(data, fmt="json")
+    assert parse_document_text(json_text, fmt="json", source="round-trip") == data
 
 
 def test_reject_recursive_yaml_alias() -> None:

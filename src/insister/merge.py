@@ -131,8 +131,18 @@ def _is_scalar(value: object) -> bool:
     return value is None or _is_bool(value) or _is_number(value) or isinstance(value, str)
 
 
-def _json_equal(left: JsonValue, right: JsonValue) -> bool:  # noqa: PLR0911
-    """Structural equality with bool/numeric distinction."""
+def _json_equal(left: JsonValue, right: JsonValue) -> bool:
+    """Structural equality with bool/numeric distinction.
+
+    Already-compared container pairs are memoized so shared subtrees (YAML
+    aliases) are compared once per pair instead of once per occurrence.
+    """
+    return _json_equal_memo(left, right, set())
+
+
+def _json_equal_memo(  # noqa: PLR0911
+    left: JsonValue, right: JsonValue, equal_pairs: set[tuple[int, int]]
+) -> bool:
     if _is_bool(left) or _is_bool(right):
         return type(left) is bool and type(right) is bool and left == right
 
@@ -149,18 +159,38 @@ def _json_equal(left: JsonValue, right: JsonValue) -> bool:  # noqa: PLR0911
     if isinstance(left, list) and isinstance(right, list):
         if len(left) != len(right):
             return False
-        return all(_json_equal(a, b) for a, b in zip(left, right, strict=True))
+        pair = (id(left), id(right))
+        if pair in equal_pairs:
+            return True
+        equal = all(_json_equal_memo(a, b, equal_pairs) for a, b in zip(left, right, strict=True))
+        if equal:
+            equal_pairs.add(pair)
+        return equal
 
     if isinstance(left, dict) and isinstance(right, dict):
         if left.keys() != right.keys():
             return False
-        return all(_json_equal(left[key], right[key]) for key in left)
+        pair = (id(left), id(right))
+        if pair in equal_pairs:
+            return True
+        equal = all(_json_equal_memo(left[key], right[key], equal_pairs) for key in left)
+        if equal:
+            equal_pairs.add(pair)
+        return equal
 
     return False
 
 
 def _freeze(value: JsonValue) -> tuple[object, ...]:
-    """Return a hashable key consistent with :func:`_json_equal` semantics."""
+    """Return a hashable key consistent with :func:`_json_equal` semantics.
+
+    Shared subtrees are frozen once per object so alias-heavy documents do not
+    expand exponentially.
+    """
+    return _freeze_memo(value, {})
+
+
+def _freeze_memo(value: JsonValue, memo: dict[int, tuple[object, ...]]) -> tuple[object, ...]:
     if value is None:
         return ("null",)
     if isinstance(value, bool):
@@ -170,10 +200,23 @@ def _freeze(value: JsonValue) -> tuple[object, ...]:
         return ("number", value)
     if isinstance(value, str):
         return ("string", value)
-    if isinstance(value, list):
-        return ("array", tuple(_freeze(item) for item in value))
-    if isinstance(value, dict):
-        return ("object", tuple(sorted((key, _freeze(item)) for key, item in value.items())))
+    if isinstance(value, (list, dict)):
+        identity = id(value)
+        cached = memo.get(identity)
+        if cached is not None:
+            return cached
+        if isinstance(value, list):
+            frozen: tuple[object, ...] = (
+                "array",
+                tuple(_freeze_memo(item, memo) for item in value),
+            )
+        else:
+            frozen = (
+                "object",
+                tuple(sorted((key, _freeze_memo(item, memo)) for key, item in value.items())),
+            )
+        memo[identity] = frozen
+        return frozen
     raise TypeError(f"Unsupported value type: {type(value).__name__}")
 
 
@@ -737,8 +780,16 @@ def _make_merger(
 
 
 def _validate_document(value: JsonValue, *, name: str) -> None:
-    """Validate that a value is a supported JSON-compatible document/value."""
-    seen: set[int] = set()
+    """Validate that a value is a supported JSON-compatible document/value.
+
+    YAML aliases parse into shared subtrees. ``active`` holds the containers on
+    the current path and detects cycles; ``validated`` memoizes successfully
+    validated containers so a shared acyclic subtree is walked once instead of
+    once per occurrence. A validated container cannot participate in a cycle:
+    its own walk would have reached every node that can reach it back.
+    """
+    active: set[int] = set()
+    validated: set[int] = set()
 
     def walk(node: JsonValue, path: str) -> None:
         if _is_bool(node) or node is None or isinstance(node, str):
@@ -749,32 +800,31 @@ def _validate_document(value: JsonValue, *, name: str) -> None:
             if node != node or node in (float("inf"), float("-inf")):  # noqa: PLR0124
                 raise ValueError(f"{name} contains non-finite number at {path or '<root>'}")
             return
-        if isinstance(node, list):
+        if isinstance(node, (list, dict)):
             node_id = id(node)
-            if node_id in seen:
+            if node_id in active:
                 raise ValueError(f"{name} contains a cyclic structure at {path or '<root>'}")
-            seen.add(node_id)
-            for index, item in enumerate(node):
-                walk(item, f"{path}/{index}" if path else f"/{index}")
-            seen.remove(node_id)
-            return
-        if isinstance(node, dict):
-            node_id = id(node)
-            if node_id in seen:
-                raise ValueError(f"{name} contains a cyclic structure at {path or '<root>'}")
-            seen.add(node_id)
-            for key, item in node.items():
-                if not isinstance(key, str):
-                    raise ValueError(
-                        f"{name} contains a non-string mapping key at {path or '<root>'}: {key!r}"
+            if node_id in validated:
+                return
+            active.add(node_id)
+            if isinstance(node, list):
+                for index, item in enumerate(node):
+                    walk(item, f"{path}/{index}" if path else f"/{index}")
+            else:
+                for key, item in node.items():
+                    if not isinstance(key, str):
+                        raise ValueError(
+                            f"{name} contains a non-string mapping key at "
+                            f"{path or '<root>'}: {key!r}"
+                        )
+                    child = (
+                        f"{path}/{key.replace('~', '~0').replace('/', '~1')}"
+                        if path
+                        else f"/{key.replace('~', '~0').replace('/', '~1')}"
                     )
-                child = (
-                    f"{path}/{key.replace('~', '~0').replace('/', '~1')}"
-                    if path
-                    else f"/{key.replace('~', '~0').replace('/', '~1')}"
-                )
-                walk(item, child)
-            seen.remove(node_id)
+                    walk(item, child)
+            active.remove(node_id)
+            validated.add(node_id)
             return
         kind = type(node).__name__
         raise ValueError(f"{name} contains unsupported value type at {path or '<root>'}: {kind}")
