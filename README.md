@@ -237,7 +237,7 @@ Document entry:
 
 Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~`, `~1` for `/`), with the `*` extension: it matches exactly one token (an array index or a mapping key), which is how policy addresses elements of dynamically indexed arrays (for example `/servers/*/disks`).
 
-Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected. Path conflicts are validated statically at startup using symlink-resolved identities. The filesystem can change after startup (for example, symlink retargeting or remounts), so this check cannot guarantee that two configured paths never refer to the same file later.
+Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected. A Projection must not resolve to the Insister configuration file itself, so the controller can never overwrite its own configuration. Path conflicts are validated statically at startup using symlink-resolved identities. The filesystem can change after startup (for example, symlink retargeting or remounts), so this check cannot guarantee that two configured paths never refer to the same file later.
 
 Runtime notes:
 
