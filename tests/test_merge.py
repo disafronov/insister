@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 from collections.abc import Iterator
+from typing import Any
 
 import pytest
 
@@ -1170,3 +1171,180 @@ def test_reconciled_document_above_legacy_limit_round_trips() -> None:
     text = dumps_document(result, fmt="yaml")
 
     assert parse_document_text(text, fmt="yaml", source="round-trip") == result
+
+
+def _element_by_id(items: list[object], element_id: int) -> dict[str, Any]:
+    """Return the first mapping element with the given ``id``."""
+    for item in items:
+        assert isinstance(item, dict)
+        if item.get("id") == element_id:
+            return item
+    raise AssertionError(f"no element with id {element_id}")
+
+
+def test_replace_targets_sharing_base_subtree_are_independent() -> None:
+    """Two replace targets fed by one Base subtree must not alias in the result."""
+    shared = {"x": {"y": 1}}
+    base = {"a": shared, "b": shared}
+    projection = {"a": {"keep": 1}, "b": {"keep": 2}}
+    policy = MergePolicy(overrides={"/a": "replace", "/b": "replace"})
+
+    result = reconcile(base, projection, policy)
+
+    assert isinstance(result, dict)
+    result["a"]["x"]["y"] = 99
+    assert result["b"]["x"]["y"] == 1
+
+
+def test_union_does_not_alias_paths_merged_from_one_base_subtree() -> None:
+    """Union at two paths over one shared Base subtree keeps them independent."""
+    shared = {"x": {"y": 1}, "s": "v"}
+    base = {"a": shared, "b": shared}
+    projection = {"a": {"u": 1}, "b": {"u": 2}}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["a"]["x"]["y"] = 99
+    assert result["b"]["x"]["y"] == 1
+
+
+def test_new_key_does_not_alias_a_merged_path_from_one_base_subtree() -> None:
+    """A Base subtree inserted as a new key stays independent from a merged path."""
+    shared = {"x": {"y": 1}}
+    base = {"a": shared, "b": shared}
+    projection = {"a": {"u": 1}}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["a"]["x"]["y"] = 99
+    assert result["b"]["x"]["y"] == 1
+
+
+def test_unmanaged_path_does_not_alias_a_merged_path_from_projection_alias() -> None:
+    """A merged key aliased with an unmanaged key must not couple their output."""
+    shared = {"x": {"y": 1}}
+    base = {"a": {"managed": 1}}
+    projection = {"a": shared, "extra": shared}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["a"]["x"]["y"] = 99
+    assert result["extra"]["x"]["y"] == 1
+
+
+def test_array_union_does_not_alias_shared_managed_elements() -> None:
+    """Elements appended by array union are independent across paths."""
+    shared = [{"id": 1, "v": {"n": 1}}, {"id": 2, "v": {"n": 2}}]
+    base = {"a": shared, "b": shared}
+    projection = {"a": [{"id": 9}], "b": [{"id": 8}]}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    first = _element_by_id(result["a"], 1)
+    second = _element_by_id(result["b"], 1)
+    first["v"]["n"] = 99
+    assert second["v"]["n"] == 1
+
+
+def test_yaml_alias_managed_and_unmanaged_paths_stay_independent() -> None:
+    """An alias shared by a managed and an unmanaged path must not couple output."""
+    base = parse_document_text("managed: {x: 1}\n", fmt="yaml", source="base")
+    projection = parse_document_text(
+        "managed: &s {user: {n: 1}}\nunmanaged: *s\n", fmt="yaml", source="projection"
+    )
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["managed"]["user"]["n"] = 99
+    assert result["unmanaged"]["user"]["n"] == 1
+
+    # YAML keeps sharing through anchors, so the same must hold after a round-trip.
+    reloaded = parse_document_text(dumps_document(result, fmt="yaml"), fmt="yaml", source="reload")
+    reloaded["managed"]["user"]["n"] = 98
+    assert reloaded["unmanaged"]["user"]["n"] == 1
+
+
+def test_mutating_result_does_not_touch_inputs() -> None:
+    """The result is independent from caller-owned inputs in the mutation direction."""
+    base = {"nested": {"a": 1}, "items": [{"x": 1}]}
+    projection = {"nested": {"b": 2}, "items": [{"y": 2}], "extra": {"k": True}}
+    base_before = copy.deepcopy(base)
+    projection_before = copy.deepcopy(projection)
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["nested"]["a"] = 99
+    result["items"][0]["y"] = 99
+    result["extra"]["k"] = False
+    assert base == base_before
+    assert projection == projection_before
+
+
+def test_deep_reconcile_is_idempotent_and_preserves_inputs() -> None:
+    """A deep single-child chain exercises the recursive merge without copying bases."""
+    depth = 200
+    base: object = {"leaf": {"n": 1}}
+    projection: object = {"leaf": {"n": 0, "user": 1}}
+    for index in range(depth):
+        base = {f"level{index}": base}
+        projection = {f"level{index}": projection}
+    base_before = copy.deepcopy(base)
+    projection_before = copy.deepcopy(projection)
+
+    result = reconcile(base, projection)
+
+    assert result == reconcile(base, result)
+    assert base == base_before
+    assert projection == projection_before
+
+
+def test_array_union_does_not_alias_one_projection_element_retained_twice() -> None:
+    """One aliased Projection element retained at two paths stays independent."""
+    shared = {"x": 1}
+    base: dict[str, Any] = {"a": {"items": []}, "b": {"items": []}}
+    projection = {"a": {"items": [shared]}, "b": {"items": [shared]}}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    first = result["a"]["items"][0]
+    second = result["b"]["items"][0]
+    assert first is not second
+    first["x"] = 99
+    assert second["x"] == 1
+
+
+def test_merge_key_does_not_alias_unmatched_projection_elements() -> None:
+    """Unmatched Projection elements retained by a merge key stay independent."""
+    shared = {"x": 1}
+    base: dict[str, Any] = {"a": {"items": []}, "b": {"items": []}}
+    projection = {"a": {"items": [shared]}, "b": {"items": [shared]}}
+    policy = MergePolicy(merge_keys={"/a/items": "id", "/b/items": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert isinstance(result, dict)
+    first = result["a"]["items"][0]
+    second = result["b"]["items"][0]
+    assert first is not second
+    first["x"] = 99
+    assert second["x"] == 1
+
+
+def test_array_union_does_not_alias_nested_projection_alias() -> None:
+    """An alias nested inside two retained elements stays independent."""
+    shared = {"x": 1}
+    base: dict[str, Any] = {"a": {"items": []}, "b": {"items": []}}
+    projection = {"a": {"items": [{"inner": shared}]}, "b": {"items": [{"inner": shared}]}}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["a"]["items"][0]["inner"]["x"] = 99
+    assert result["b"]["items"][0]["inner"]["x"] == 1
