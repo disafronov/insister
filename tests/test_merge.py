@@ -1302,3 +1302,49 @@ def test_deep_reconcile_is_idempotent_and_preserves_inputs() -> None:
     assert result == reconcile(base, result)
     assert base == base_before
     assert projection == projection_before
+
+
+def test_array_union_does_not_alias_one_projection_element_retained_twice() -> None:
+    """One aliased Projection element retained at two paths stays independent."""
+    shared = {"x": 1}
+    base: dict[str, Any] = {"a": {"items": []}, "b": {"items": []}}
+    projection = {"a": {"items": [shared]}, "b": {"items": [shared]}}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    first = result["a"]["items"][0]
+    second = result["b"]["items"][0]
+    assert first is not second
+    first["x"] = 99
+    assert second["x"] == 1
+
+
+def test_merge_key_does_not_alias_unmatched_projection_elements() -> None:
+    """Unmatched Projection elements retained by a merge key stay independent."""
+    shared = {"x": 1}
+    base: dict[str, Any] = {"a": {"items": []}, "b": {"items": []}}
+    projection = {"a": {"items": [shared]}, "b": {"items": [shared]}}
+    policy = MergePolicy(merge_keys={"/a/items": "id", "/b/items": "id"})
+
+    result = reconcile(base, projection, policy)
+
+    assert isinstance(result, dict)
+    first = result["a"]["items"][0]
+    second = result["b"]["items"][0]
+    assert first is not second
+    first["x"] = 99
+    assert second["x"] == 1
+
+
+def test_array_union_does_not_alias_nested_projection_alias() -> None:
+    """An alias nested inside two retained elements stays independent."""
+    shared = {"x": 1}
+    base: dict[str, Any] = {"a": {"items": []}, "b": {"items": []}}
+    projection = {"a": {"items": [{"inner": shared}]}, "b": {"items": [{"inner": shared}]}}
+
+    result = reconcile(base, projection)
+
+    assert isinstance(result, dict)
+    result["a"]["items"][0]["inner"]["x"] = 99
+    assert result["b"]["items"][0]["inner"]["x"] == 1
