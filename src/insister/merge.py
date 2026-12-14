@@ -367,18 +367,64 @@ def _validate_pattern_ambiguity(mapping: Mapping[tuple[str, ...], object], *, wh
                 )
 
 
+def _structural_hash(value: JsonValue, memo: dict[int, int]) -> int:
+    """Return a hash consistent with :func:`_json_equal`, memoizing subtrees.
+
+    The digest is built from child digests, so a shared subtree is hashed once
+    per distinct container instead of once per alias expansion.
+    """
+    if value is None:
+        return hash(("null",))
+    if isinstance(value, bool):
+        return hash(("bool", value))
+    if isinstance(value, (int, float)):
+        # bool is handled above; equal int/float values have equal Python hashes.
+        return hash(("number", value))
+    if isinstance(value, str):
+        return hash(("string", value))
+    if isinstance(value, (list, dict)):
+        identity = id(value)
+        cached = memo.get(identity)
+        if cached is not None:
+            return cached
+        if isinstance(value, list):
+            digest = hash(("array", tuple(_structural_hash(item, memo) for item in value)))
+        else:
+            digest = hash(
+                (
+                    "object",
+                    tuple(
+                        sorted((key, _structural_hash(item, memo)) for key, item in value.items())
+                    ),
+                )
+            )
+        memo[identity] = digest
+        return digest
+    raise TypeError(f"Unsupported value type: {type(value).__name__}")
+
+
 def _array_union(base_list: list[JsonValue], projection_list: list[JsonValue]) -> list[JsonValue]:
     """Union arrays by keeping projection items and appending missing base items."""
     # Preserve existing projection elements (including duplicates) and order.
     merged = list(projection_list)
-    # Hash-based membership keeps reconciliation linear in array sizes. Values
-    # are already validated as JSON-compatible by reconcile().
-    seen = {_freeze(item) for item in merged}
+    # Membership is hash-based, with memoized structural hashes and memoized
+    # structural equality on collisions. Both memos are shared by the whole
+    # union so shared subtrees (YAML aliases) are not expanded per occurrence.
+    # Values are already validated as JSON-compatible by reconcile().
+    hash_memo: dict[int, int] = {}
+    equal_pairs: set[tuple[int, int]] = set()
+    buckets: dict[int, list[JsonValue]] = {}
+    for item in merged:
+        buckets.setdefault(_structural_hash(item, hash_memo), []).append(item)
     for item in base_list:
-        key = _freeze(item)
-        if key not in seen:
-            merged.append(copy.deepcopy(item))
-            seen.add(key)
+        digest = _structural_hash(item, hash_memo)
+        bucket = buckets.get(digest)
+        if bucket is not None and any(
+            _json_equal_memo(item, existing, equal_pairs) for existing in bucket
+        ):
+            continue
+        merged.append(copy.deepcopy(item))
+        buckets.setdefault(digest, []).append(item)
     return merged
 
 

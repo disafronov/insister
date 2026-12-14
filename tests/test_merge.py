@@ -1026,15 +1026,17 @@ class _CountingList(list[object]):
 
 
 class _CountingStr(str):
-    """String that counts equality comparisons."""
+    """String that counts equality comparisons and hashing."""
 
     comparisons = 0
+    hashes = 0
 
     def __eq__(self, other: object) -> bool:
         type(self).comparisons += 1
         return super().__eq__(other)
 
     def __hash__(self) -> int:
+        type(self).hashes += 1
         return super().__hash__()
 
 
@@ -1091,6 +1093,49 @@ def test_json_equal_walks_shared_subtrees_once() -> None:
     # Without memoization the leaves are compared 2**depth times. With it, only
     # the leaf pair is compared, once per element of the first list level.
     assert _CountingStr.comparisons == 2
+
+
+def test_array_union_shared_graphs_hash_and_compare_once_per_pair() -> None:
+    """Array union memoizes shared-subtree hashing and structural equality."""
+    _CountingStr.hashes = 0
+    _CountingStr.comparisons = 0
+    depth = 16
+    base = {"items": [_shared_chain(depth, _CountingStr("leaf"))]}
+    projection = {"items": [_shared_chain(depth, _CountingStr("leaf"))]}
+
+    result = reconcile(base, projection)
+
+    assert len(result["items"]) == 1
+    # Without memoization hashing and equality expand the shared graph 2**depth
+    # times; with it every distinct node pair is visited once.
+    assert _CountingStr.hashes <= 16
+    assert _CountingStr.comparisons == 2
+
+
+def test_array_union_shared_graphs_with_different_leaves_stay_distinct() -> None:
+    """Structurally different shared graphs are not conflated by their shape."""
+    depth = 5
+    base = {"items": [_shared_chain(depth, "base-leaf")]}
+    projection = {"items": [_shared_chain(depth, "projection-leaf")]}
+
+    result = reconcile(base, projection)
+
+    assert len(result["items"]) == 2
+    assert result["items"][0] == _shared_chain(depth, "projection-leaf")
+    assert result["items"][1] == _shared_chain(depth, "base-leaf")
+
+
+def test_array_union_hash_collisions_fall_back_to_structural_equality(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A hash collision must not merge structurally distinct values."""
+    monkeypatch.setattr("insister.merge._structural_hash", lambda value, memo: 0)
+    base = {"items": [True, 1, 1.0, {"a": [1]}]}
+    projection = {"items": [1.0, {"a": [1]}]}
+
+    result = reconcile(base, projection)
+
+    assert result == {"items": [1.0, {"a": [1]}, True]}
 
 
 def test_reconcile_shared_yaml_subtrees_leaves_inputs_untouched() -> None:
