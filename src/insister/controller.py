@@ -104,6 +104,11 @@ class Controller:
         # Scheduled reconciliations currently executing. Kept under the same
         # lock as _pending so shutdown can take a consistent snapshot.
         self._active_reconciles: set[threading.Thread] = set()
+        # Documents with a scheduled reconciliation in flight and the monotonic
+        # time of the last event observed while it ran. Together they collapse a
+        # sustained event stream into one running pass plus one follow-up pass.
+        self._running: set[str] = set()
+        self._dirty: dict[str, float] = {}
         self._debounce_seconds = max(config.watch.debounce_ms, 0) / 1000.0
 
     @property
@@ -142,6 +147,7 @@ class Controller:
         with self._pending_lock:
             timers = list(self._pending.values())
             self._pending.clear()
+            self._dirty.clear()
             active = list(self._active_reconciles)
         for timer in timers:
             timer.cancel()
@@ -152,20 +158,33 @@ class Controller:
         for thread in waiting:
             thread.join()
 
+    def _arm_timer_locked(self, name: str, delay: float) -> None:
+        """Replace the pending timer for ``name`` with one firing after ``delay``.
+
+        The caller must hold ``_pending_lock``.
+        """
+        existing = self._pending.get(name)
+        if existing is not None:
+            existing.cancel()
+        timer = threading.Timer(delay, self._run_scheduled, args=(name,))
+        timer.daemon = True
+        self._pending[name] = timer
+        timer.start()
+
     def _schedule(self, name: str) -> None:
-        delay = self._debounce_seconds
         with self._pending_lock:
             # Re-check under the lock: stop() may have started between the event
             # and timer registration.
             if self.stop_requested:
                 return
-            existing = self._pending.get(name)
-            if existing is not None:
-                existing.cancel()
-            timer = threading.Timer(delay, self._run_scheduled, args=(name,))
-            timer.daemon = True
-            self._pending[name] = timer
-            timer.start()
+            if name in self._running:
+                # A scheduled pass for this document is already executing.
+                # Remember the latest event instead of stacking another thread
+                # that would only block on the document lock. Exactly one
+                # follow-up pass runs when the current one finishes.
+                self._dirty[name] = time.monotonic()
+                return
+            self._arm_timer_locked(name, self._debounce_seconds)
 
     def _run_scheduled(self, name: str) -> None:
         current = threading.current_thread()
@@ -174,9 +193,10 @@ class Controller:
             # started while this timer was waking up.
             if self._pending.get(name) is not current:
                 return
+            self._pending.pop(name, None)
             if self.stop_requested:
-                self._pending.pop(name, None)
                 return
+            self._running.add(name)
             self._active_reconciles.add(current)
         try:
             self.reconcile_document(name, reason="watch")
@@ -185,8 +205,15 @@ class Controller:
         finally:
             with self._pending_lock:
                 self._active_reconciles.discard(current)
-                if self._pending.get(name) is current:
-                    self._pending.pop(name, None)
+                self._running.discard(name)
+                dirty_at = self._dirty.pop(name, None)
+                if dirty_at is not None and not self.stop_requested:
+                    # Events arrived while this pass ran. Arm exactly one
+                    # follow-up after the remaining debounce window of the last
+                    # event, so the debounce guarantee is preserved without
+                    # piling up one thread per event.
+                    remaining = max(0.0, dirty_at + self._debounce_seconds - time.monotonic())
+                    self._arm_timer_locked(name, remaining)
 
     def _document_names_for_path(self, changed: Path) -> frozenset[str]:
         """Return documents whose configured paths currently resolve to a path.

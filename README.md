@@ -423,6 +423,7 @@ Insister provides eventual consistency, not strict write prevention.
 - If a concurrent write happens in the remaining window between the final pre-commit check and `os.replace()`, that write can still be overwritten. A later watch/periodic reconciliation pass will reconcile managed values again, but it cannot restore unmanaged data that was already lost.
 - Atomic replacement changes file inode/metadata semantics; mount shared directories (not single files) in containers.
 - Comments/formatting are not preserved.
+- Filesystem events are coalesced per document: at most one scheduled reconciliation runs for a document at a time, and events observed during it collapse into a single follow-up pass after the remaining debounce window. Periodic reconciliation is independent and may repeat a pass; duplicate passes are bounded and idempotent.
 
 ## Security boundary
 
