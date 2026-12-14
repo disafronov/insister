@@ -33,6 +33,8 @@ result = reconcile(base, projection, MergePolicy())
 
 Public API: `reconcile(base, projection, policy=None)`, `MergePolicy(overrides={...}, merge_keys={...})`, `__version__`.
 
+`reconcile` returns a new document that is independent from `base` and `projection`: it never contains caller-owned containers, so mutating the result never mutates the inputs. Internal sharing is not part of the contract: when the inputs share mutable subtrees (for example YAML anchors), the result may share them too, and mutating one occurrence can then affect another. Reconciliation does not introduce new sharing between subtrees that were independent in the inputs. `copy.deepcopy` a result subtree before mutating it if it must be isolated from other occurrences.
+
 ## Architectural model
 
 Insister works with two persistent documents:

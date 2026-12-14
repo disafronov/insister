@@ -768,15 +768,25 @@ def _make_merger(
             return copy.deepcopy(nxt)
 
         # Union: preserve unmanaged keys from projection; enforce/merge keys from Base.
-        result: dict[str, JsonValue] = copy.deepcopy(base)
+        # Keys that Base manages are merged below, so only unmanaged projection
+        # values need their own copy. One memo per mapping keeps the sharing a
+        # single deepcopy of the whole mapping would keep.
+        result: dict[str, JsonValue] = {}
+        copied: dict[int, Any] = {}
+        for key, value in base.items():
+            if key in nxt:
+                result[key] = value
+            else:
+                result[key] = copy.deepcopy(value, copied)
         for key, nxt_value in nxt.items():
             child_path = [*path, key]
             if key not in result:
                 result[key] = copy.deepcopy(nxt_value)
             else:
-                result[key] = config.value_strategy(
-                    child_path, result[key], copy.deepcopy(nxt_value)
-                )
+                # nxt_value is not copied here: every strategy that retains it
+                # copies it at the retention site (replace, override, type
+                # conflict, array append/merge), so an extra copy is redundant.
+                result[key] = config.value_strategy(child_path, result[key], nxt_value)
         return result
 
     def merge_list(
@@ -885,7 +895,14 @@ def reconcile(
 ) -> JsonValue:
     """Reconcile a projection document against a base document.
 
-    The returned document is a new object and input documents are not mutated.
+    The returned document is independent from the inputs: it contains no
+    caller-owned containers, so mutating it never mutates ``base`` or
+    ``projection``. Internal sharing is not part of the contract: when the
+    inputs share mutable subtrees (for example YAML anchors), the result may
+    share them too, and mutating one occurrence can then affect another.
+    Reconciliation does not introduce new sharing between subtrees that were
+    independent in the inputs. Deep-copy a result subtree before mutating it
+    when it must be isolated from other occurrences.
     """
     policy = policy or MergePolicy()
     overrides, merge_keys = policy.validated()
