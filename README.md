@@ -189,9 +189,9 @@ Base and Projection may use different formats. The merge engine operates on a co
 
 Insister rejects unsupported or ambiguous structures (for example: duplicate keys, non-string YAML mapping keys, unsupported YAML tags, cyclic structures, non-finite numbers, or YAML values that do not map to JSON-compatible semantics).
 
-YAML anchors and aliases are supported. Aliased subtrees stay shared in memory: validation, equality and array-union membership traverse each distinct subtree once, so there is no fixed document-size limit and alias-heavy documents are not expanded exponentially. Alias cycles are rejected. YAML serialization keeps sharing via anchors; JSON and JSON5 have no aliases, so serializing a shared document expands it and the output is proportional to the expanded logical size.
+YAML anchors and aliases are supported. Aliased subtrees stay shared in memory and there is no fixed document-size limit. Memoization avoids repeated traversal of shared subtrees in document validation, structural hashing, and equality comparisons of container pairs that have already compared equal. This is not a general guarantee for all reconciliation work: path-dependent merge traversal, wildcard policy expansion, and JSON/JSON5 serialization can still scale with the expanded logical size of an alias-heavy document. Alias cycles are rejected. YAML serialization keeps sharing via anchors; JSON and JSON5 have no aliases, so serializing a shared document expands it.
 
-Comments/formatting/anchors are not preserved. Semantically unchanged documents are not rewritten.
+Comments, formatting, and original anchor names are not preserved. Semantically unchanged documents are not rewritten.
 
 ## Controller configuration
 
@@ -237,7 +237,7 @@ Document entry:
 
 Policy paths use JSON Pointer syntax (RFC 6901), including escaping (`~0` for `~`, `~1` for `/`), with the `*` extension: it matches exactly one token (an array index or a mapping key), which is how policy addresses elements of dynamically indexed arrays (for example `/servers/*/disks`).
 
-Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected. A Projection must not resolve to the Insister configuration file itself, so the controller can never overwrite its own configuration. Path conflicts are validated statically at startup using symlink-resolved identities. The filesystem can change after startup (for example, symlink retargeting or remounts), so this check cannot guarantee that two configured paths never refer to the same file later.
+Configuration is validated strictly: unknown options, invalid strategies, invalid JSON Pointers, duplicate document names, duplicate/conflicting document paths, and contradictory nested overrides are rejected. A Projection that resolves to the Insister configuration file itself is rejected at startup, so the controller does not intentionally overwrite its own configuration. Path conflicts are validated statically at startup using symlink-resolved identities. The filesystem can change after startup (for example, symlink retargeting or remounts), so this check cannot guarantee that two configured paths never refer to the same file later.
 
 Runtime notes:
 
@@ -245,7 +245,7 @@ Runtime notes:
 - Base and Projection are re-read from disk on every reconciliation pass.
 - Document paths are interpreted relative to the process working directory, not the configuration file directory. Prefer absolute paths, especially in containers.
 - Configured paths are used as written: `..` is not collapsed lexically, because POSIX applies `..` after resolving symlinks. For example, `link/../file` follows the symlink target directory.
-- For Kubernetes ConfigMap/Secret mounts, updates may appear as directory/symlink swaps. Insister watches configured parent directories and also runs periodic reconciliation, so updates are applied without restart (eventual, bounded by `watch` settings).
+- For Kubernetes ConfigMap/Secret mounts, updates may appear as directory/symlink swaps. Insister watches configured parent directories and also runs periodic reconciliation, so updates are applied without restart. Convergence is eventual: the periodic interval is a fallback trigger, not a hard wall-clock deadline, so processing time, errors, and retries can delay it.
 
 ## CLI
 
@@ -271,11 +271,11 @@ Exit codes:
 - `1` — reconciliation/health failure (including invalid Base/Projection or reconciliation errors in one-shot mode), or a stale readiness file that cannot be removed at startup
 - `2` — invalid configuration, CLI usage error, or a readiness file path that conflicts with the configuration or a managed document path
 
-Readiness (`--readiness-file` / `insister health`) means the last full reconciliation pass across all configured documents completed without errors. If any document fails, readiness becomes not ready until a subsequent full pass succeeds. In continuous mode Insister keeps running and retries via watch/periodic reconciliation.
+Readiness (`--readiness-file` / `insister health`) aggregates each document's latest reconciliation outcome: it is ready when every configured document's most recent reconciliation succeeded. If any document fails, readiness becomes not ready; it is restored as soon as that document reconciles successfully again, without requiring a subsequent full pass. In continuous mode Insister keeps running and retries via watch/periodic reconciliation.
 
 The readiness file must be a separate path. Insister refuses to start when `--readiness-file` refers to the configuration file, to the Base or Projection of any document, or to the same file through a relative path, `..`, symlink, or hard link (exit code `2`). Conflict checks run before any file is removed or written, so the conflicting file is never modified.
 
-A stale readiness file from a previous run is removed at startup. If it cannot be removed, the run fails with exit code `1` rather than starting with an unreliable readiness state. While running, failed removals are retried and are never logged as successful; a failed publication that already created the marker is cleaned up when readiness is lost, so only a persistent filesystem failure can leave a stale marker behind.
+The readiness marker is published by a polling thread, so `insister health` can briefly lag the controller state after a readiness change. A stale readiness file from a previous run is removed at startup. If it cannot be removed, the run fails with exit code `1` rather than starting with an unreliable readiness state. While running, failed removals are retried and are never logged as successful; a failed publication that already created the marker is cleaned up when readiness is lost, so only a persistent filesystem failure can leave a stale marker behind. An abnormal termination (for example `SIGKILL`, a crash, or an OOM kill) bypasses cleanup and can leave a stale marker behind; `insister health` then reports ready even though the controller is gone. The next start with a valid configuration removes it before reconciling.
 
 When the configuration itself is invalid, the configured Base and Projection paths are unknown, so the readiness path cannot be proven safe to remove. Insister leaves it untouched in that case: a stale marker may survive a failed start, but a managed file is never deleted to clean readiness.
 
