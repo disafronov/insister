@@ -403,70 +403,14 @@ def _structural_hash(value: JsonValue, memo: dict[int, int]) -> int:
     raise TypeError(f"Unsupported value type: {type(value).__name__}")
 
 
-def _alias_unsafe_containers(root: JsonValue) -> set[int]:
-    """Return ids of containers whose subtree contains an aliased container.
-
-    A container is aliased when ``root`` reaches it through more than one path
-    (for example a YAML anchor referenced twice). Retaining an aliased subtree
-    at two output paths would couple them: mutating one occurrence would change
-    the other. Retention sites therefore deep-copy elements whose subtree
-    contains an alias, and this set answers that question in O(1).
-
-    Aliasing propagates both ways: every descendant of an aliased container is
-    reachable through the same multiple paths, and every ancestor of one would
-    duplicate the alias if retained as a whole.
-    """
-    unsafe: set[int] = set()
-    seen: set[int] = set()
-    marked: set[int] = set()
-    parents: dict[int, list[int]] = {}
-    stack: list[JsonValue] = [root]
-    while stack:
-        node = stack.pop()
-        if not isinstance(node, (dict, list)):
-            continue
-        node_id = id(node)
-        if node_id in seen:
-            # Second reach: mark the node and its descendants...
-            pending: list[JsonValue] = [node]
-            while pending:
-                current = pending.pop()
-                if not isinstance(current, (dict, list)) or id(current) in marked:
-                    continue
-                marked.add(id(current))
-                unsafe.add(id(current))
-                pending.extend(current.values() if isinstance(current, dict) else current)
-            # ...then every ancestor, which would duplicate the alias.
-            ancestors = list(parents.get(node_id, ()))
-            while ancestors:
-                current_id = ancestors.pop()
-                if current_id in unsafe:
-                    continue
-                unsafe.add(current_id)
-                ancestors.extend(parents.get(current_id, ()))
-            continue
-        seen.add(node_id)
-        for child in node.values() if isinstance(node, dict) else node:
-            if isinstance(child, (dict, list)):
-                parents.setdefault(id(child), []).append(node_id)
-                stack.append(child)
-    return unsafe
-
-
-def _array_union(
-    base_list: list[JsonValue],
-    projection_list: list[JsonValue],
-    unsafe: set[int],
-) -> list[JsonValue]:
+def _array_union(base_list: list[JsonValue], projection_list: list[JsonValue]) -> list[JsonValue]:
     """Union arrays by keeping projection items and appending missing base items."""
     # Preserve existing projection elements (including duplicates) and order.
-    # Elements carrying an alias are copied so no two output paths share one
-    # occurrence; the memo keeps the sharing inside this union (as one deepcopy
-    # of the list would) without expanding shared subtrees per occurrence.
-    copied: dict[int, Any] = {}
-    merged: list[JsonValue] = [
-        copy.deepcopy(item, copied) if id(item) in unsafe else item for item in projection_list
-    ]
+    # The mapping-level merge no longer deep-copies the whole Projection, so
+    # retained elements are copied here: one deepcopy of the list keeps the
+    # sharing inside it (as the old mapping-level copy did) while no two output
+    # paths share one occurrence.
+    merged: list[JsonValue] = copy.deepcopy(projection_list)
     # Membership is hash-based, with memoized structural hashes and memoized
     # structural equality on collisions. Both memos are shared by the whole
     # union so shared subtrees (YAML aliases) are not expanded per occurrence.
@@ -520,8 +464,6 @@ def _array_merge_by_key(
     projection_list: list[JsonValue],
     managed_list: list[JsonValue],
     spec: tuple[str, ...],
-    *,
-    unsafe: set[int],
 ) -> list[JsonValue]:
     """Union arrays of objects, matching managed elements by identity.
 
@@ -533,14 +475,17 @@ def _array_merge_by_key(
     Recursive policy paths use the managed element's Base index, so index-based
     policy addresses Base positions regardless of Projection order.
     """
-    merged = list(projection_list)
+    # The mapping-level merge no longer deep-copies the whole Projection, so
+    # retained elements are copied here: one deepcopy of the list keeps the
+    # sharing inside it (as the old mapping-level copy did) while no two output
+    # paths share one occurrence.
+    merged = copy.deepcopy(projection_list)
     positions: dict[tuple[object, ...], int] = {}
     for index, item in enumerate(merged):
         identity = _element_identity(item, spec)
         if identity is not None:
             positions.setdefault(identity, index)
 
-    matched: set[int] = set()
     for managed_index, managed in enumerate(managed_list):
         identity = _element_identity(managed, spec)
         if identity is None:  # pragma: no cover - Base is validated before merging
@@ -551,16 +496,9 @@ def _array_merge_by_key(
             positions[identity] = len(merged)
             merged.append(copy.deepcopy(managed))
         else:
-            matched.add(target)
             merged[target] = config.value_strategy(
                 [*path, managed_index], merged[target], copy.deepcopy(managed)
             )
-    # Unmatched projection elements stay shared; copy the ones carrying an
-    # alias so no two output paths share one occurrence (memo as in the union).
-    copied: dict[int, Any] = {}
-    for index, item in enumerate(merged):
-        if index not in matched and id(item) in unsafe:
-            merged[index] = copy.deepcopy(item, copied)
     return merged
 
 
@@ -819,7 +757,6 @@ def _validate_merge_keys_against_base(
 def _make_merger(
     overrides: dict[tuple[str, ...], StrategyName],
     merge_keys: dict[tuple[str, ...], tuple[str, ...]],
-    projection: JsonValue,
 ) -> Merger:
     """Create a deepmerge Merger with path-aware strategies.
 
@@ -827,18 +764,7 @@ def _make_merger(
     is the managed Base value (the overlay that wins). ``path`` is threaded
     through nested dictionaries, which lets both ``overrides`` and ``merge_keys``
     resolve their JSON Pointer target.
-
-    ``projection`` is only inspected for aliasing when an array merge retains
-    Projection elements for the first time, so documents without arrays never
-    pay for the analysis.
     """
-    unsafe_cache: set[int] | None = None
-
-    def unsafe_containers() -> set[int]:
-        nonlocal unsafe_cache
-        if unsafe_cache is None:
-            unsafe_cache = _alias_unsafe_containers(projection)
-        return unsafe_cache
 
     def merge_dict(
         config: Merger, path: list[object], base: dict[str, JsonValue], nxt: dict[str, JsonValue]
@@ -881,12 +807,10 @@ def _make_merger(
             return copy.deepcopy(nxt)
         merge_key = _lookup_policy(merge_keys, pointer)
         if merge_key is not None:
-            return _array_merge_by_key(
-                config, path, base, nxt, merge_key, unsafe=unsafe_containers()
-            )
+            return _array_merge_by_key(config, path, base, nxt, merge_key)
         # Union: keep projection elements, append missing mandatory base elements.
         # Without a merge key, arrays have no identity contract and are not recursed into.
-        return _array_union(nxt, base, unsafe_containers())
+        return _array_union(nxt, base)
 
     def override_value(
         _config: Merger, path: list[object], _base: JsonValue, nxt: JsonValue
@@ -1009,7 +933,7 @@ def reconcile(
             "Invalid strategy 'union' for scalar root value; scalars support only 'replace'"
         )
 
-    merger = _make_merger(overrides, merge_keys, projection_copy)
+    merger = _make_merger(overrides, merge_keys)
 
     # For top-level scalar/base type conflict cases, enforce Base precedence directly.
     # (Merger also would via type_conflict override, but this keeps semantics explicit.)
