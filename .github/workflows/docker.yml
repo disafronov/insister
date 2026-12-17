@@ -19,6 +19,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions: {}
     outputs:
+      aliases: ${{ steps.aliases.outputs.tags }}
       pr-head-short-sha: ${{ steps.pr-head.outputs.sha }}
     steps:
       - name: Shorten PR head SHA
@@ -39,6 +40,33 @@ jobs:
             exit 1
           fi
 
+      - name: Select floating tags
+        id: aliases
+        shell: bash
+        env:
+          PR: ${{ github.event.pull_request.number }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+
+          pr = os.environ["PR"]
+          tag = os.environ["TAG"]
+          aliases = []
+          if pr:
+              aliases = [f"pr-{pr}"]
+          elif "-" not in tag:
+              major, minor, _ = map(int, tag[1:].split("."))
+              aliases = ["latest"]
+              if major:
+                  aliases.append(str(major))
+              if major or minor:
+                  aliases.append(f"{major}.{minor}")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tags={json.dumps(aliases)}", file=output)
+          PY
+
   docker:
     name: Docker
     needs: validate
@@ -57,15 +85,87 @@ jobs:
       meta-labels: |
         ${{ github.event.pull_request.head.sha && format('image.pr.head.sha={0}', github.event.pull_request.head.sha) || '' }}
       meta-images: ghcr.io/${{ github.repository }}
+      meta-flavor: |
+        latest=false
       meta-tags: |
-        type=ref,event=pr
         type=ref,event=pr,suffix=-${{ needs.validate.outputs.pr-head-short-sha }}
         type=ref,event=pr,suffix=-${{ github.run_number }}.${{ github.run_attempt }}
         type=semver,pattern={{version}}
-        type=semver,pattern={{major}}.{{minor}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.0.') }}
-        type=semver,pattern={{major}},enable=${{ !startsWith(github.ref, 'refs/tags/v0.') }}
     secrets:
       registry-auths: |
         - registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
+
+  reconcile:
+    name: Reconcile ${{ matrix.tag }}
+    needs: [validate, docker]
+    if: needs.validate.outputs.aliases != '[]'
+    runs-on: ubuntu-latest
+    permissions:
+      packages: write
+    strategy:
+      fail-fast: false
+      matrix:
+        tag: ${{ fromJSON(needs.validate.outputs.aliases) }}
+    concurrency:
+      group: docker-reconcile-${{ matrix.tag }}
+      cancel-in-progress: false
+    steps:
+      - name: Install regctl
+        shell: bash
+        run: |
+          curl --fail --silent --show-error --location \
+            https://github.com/regclient/regclient/releases/download/v0.12.0/regctl-linux-amd64 \
+            --output "$RUNNER_TEMP/regctl"
+          echo "5d29de7d03b04b50e03d7504bf57430d0d0cb434ffa126989b09960f1b0180e4  $RUNNER_TEMP/regctl" | sha256sum --check
+          chmod +x "$RUNNER_TEMP/regctl"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Login to GHCR
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Reconcile floating tag
+        shell: bash
+        env:
+          IMAGE: ghcr.io/${{ github.repository }}
+          ALIAS: ${{ matrix.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import subprocess
+
+          image = os.environ["IMAGE"].lower()
+          alias = os.environ["ALIAS"]
+
+          def regctl(*args):
+              return subprocess.check_output(["regctl", *args], text=True).strip()
+
+          tags = set(regctl("tag", "ls", image).splitlines())
+          candidates = []
+          for tag in tags:
+              if alias.startswith("pr-"):
+                  match = re.fullmatch(re.escape(alias) + r"-([0-9]+)\.([0-9]+)", tag)
+              else:
+                  match = re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", tag)
+                  if alias != "latest" and not tag.startswith(alias + "."):
+                      continue
+              if match:
+                  candidates.append((tuple(map(int, match.groups())), tag))
+
+          if not candidates:
+              raise RuntimeError(f"No version tags found for {alias}")
+          _, source = max(candidates)
+          digest = regctl("image", "digest", f"{image}:{source}")
+          target = f"{image}:{alias}"
+          if alias in tags and regctl("image", "digest", target) == digest:
+              print(f"{target} already points to {digest}")
+          else:
+              regctl("image", "copy", f"{image}@{digest}", target)
+              if regctl("image", "digest", target) != digest:
+                  raise RuntimeError(f"Digest mismatch for {target}")
+              print(f"{target} -> {source} ({digest})")
+          PY
