@@ -1,5 +1,3 @@
-# syntax=docker/dockerfile:1
-
 # Both stages intentionally use the same pinned Python image. The builder
 # installs the project into a venv that is copied into the runtime stage; a venv
 # created by a different Python minor is not importable (its packages live under
